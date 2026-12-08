@@ -1,0 +1,48 @@
+package cn.yuegou.engine
+
+import android.content.Context
+import com.tom_roush.pdfbox.pdmodel.*
+import com.tom_roush.pdfbox.pdmodel.encryption.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.Locale
+
+@RunWith(AndroidJUnit4::class)
+class PdfBoxContentTest {
+    private val ctx: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private fun fixture(): File {
+        fun stream(s:String)="<< /Length ${s.length} >>\nstream\n$s\nendstream"
+        val objects=listOf("<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /PageLabels << /Nums [0 << /S /r >>] >> /Dests << /here [3 0 R /Fit] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 220] /CropBox [10 10 310 210] /Rotate 90 /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [9 0 R 10 0 R] >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",stream("BT /F1 18 Tf 40 110 Td (AB) Tj ET"),
+            stream("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <41> <4E2D> <42> <6587> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end"),
+            "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>", "<< /Title (chapter) /Parent 7 0 R /Dest /here >>",
+            "<< /Type /Annot /Subtype /Link /Rect [40 30 70 50] /Dest /here >>", "<< /Type /Annot /Subtype /Link /Rect [80 30 90 50] /A << /S /URI /URI (https://example.org/) >> >>")
+        val bytes=buildString { append("%PDF-1.5\n"); val offsets=objects.mapIndexed { i,s -> length.also { append("${i+1} 0 obj\n$s\nendobj\n") } }; val xref=length
+            append("xref\n0 ${objects.size+1}\n0000000000 65535 f \n"); offsets.forEach { append(String.format(Locale.ROOT,"%010d 00000 n \n",it)) }; append("trailer\n<< /Size ${objects.size+1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n") }
+        return File.createTempFile("fixture",".pdf",ctx.cacheDir).apply { writeText(bytes,Charsets.US_ASCII) }
+    }
+    @Test fun parsesAndLocatesChineseTextAndNamedLinksOnRotatedCroppedPage() {
+        PdfBoxContent.open(ctx,fixture()).use { d ->
+            assertEquals(listOf("i"),d.labels()); assertEquals(ContentOutline("chapter",0,ContentTarget.Page(1)),d.outline().single())
+            val p=d.page(1); assertEquals(2,p.links.size); assertEquals(ContentTarget.Page(1),p.links.first().target); assertEquals(ContentRect(.1f,.1f,.2f,.2f),p.links.first().rect)
+            assertEquals(ContentTarget.Web("https://example.org/"),p.links.last().target)
+            val hit=p.search("中文").single(); assertEquals("中文",hit.text); assertEquals(2,hit.rects.size)
+            val r=hit.rects.first(); assertEquals(.5f,r.left,.001f);assertEquals(.1f,r.top,.001f); assertEquals("中",p.selectAt((r.left+r.right)/2,(r.top+r.bottom)/2)?.text)
+        }
+    }
+    @Test fun restrictedDocumentStillHasNavigationButNoTextOrAnnotationPermission() {
+        val file=fixture(); val encrypted=File.createTempFile("restricted",".pdf",ctx.cacheDir)
+        PDDocument.load(file).use { d -> val access=AccessPermission().apply { setCanExtractContent(false);setCanModifyAnnotations(false) };d.protect(StandardProtectionPolicy("owner-secret","",access));d.save(encrypted) }
+        PdfBoxContent.open(ctx,encrypted).use { d -> assertEquals(ContentPermissions(false,false),d.permissions);assertTrue(d.page(1).text.isEmpty());assertTrue(d.page(1).links.isNotEmpty()) }
+    }
+    @Test fun rejectsUnsafeUrlsAndPreservesCjkWhitespaceOffsets() {
+        listOf("file:///tmp/test","javascript:alert(1)","https://safe.example@elsewhere.example/").forEach { assertNull(webTarget(it)) }
+        val p=ContentPage(2,"中 \n文",emptyList(),emptyList());assertEquals(4,p.search("中文").single().end);assertTrue(p.search("无").isEmpty())
+    }
+}

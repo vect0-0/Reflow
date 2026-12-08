@@ -1,0 +1,84 @@
+package cn.yuegou.engine
+
+import java.net.URI
+
+/** Fraction of the displayed, rotated CropBox, top-left origin, right/down positive. */
+data class ContentRect(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    fun contains(x: Float, y: Float) = x in left..right && y in top..bottom
+}
+
+internal fun displayRect(x1: Float, y1: Float, x2: Float, y2: Float, width: Float, height: Float, rotation: Int): ContentRect? {
+    if (width <= 0 || height <= 0) return null
+    fun point(x: Float, y: Float): Pair<Float, Float> {
+        val u = x / width; val v = y / height
+        return when (Math.floorMod(rotation, 360)) { 90 -> v to u; 180 -> 1-u to v; 270 -> 1-v to 1-u; else -> u to 1-v }
+    }
+    val (x,y) = point(x1,y1); val (a,b) = point(x2,y2)
+    return ContentRect(minOf(x,a).coerceIn(0f,1f), minOf(y,b).coerceIn(0f,1f), maxOf(x,a).coerceIn(0f,1f), maxOf(y,b).coerceIn(0f,1f)).takeIf { it.right > it.left && it.bottom > it.top }
+}
+
+sealed interface ContentTarget {
+    data class Page(val page: Int) : ContentTarget
+    data class Web(val url: String) : ContentTarget
+}
+internal fun webTarget(raw: String?): ContentTarget.Web? = raw?.let {
+    runCatching { URI(it) }.getOrNull()?.takeIf { u -> u.scheme?.lowercase() in setOf("http","https") && !u.host.isNullOrEmpty() && u.rawUserInfo == null }?.let { ContentTarget.Web(raw) }
+}
+data class ContentLink(val rect: ContentRect, val target: ContentTarget)
+data class ContentOutline(val title: String, val depth: Int, val target: ContentTarget?)
+data class ContentPermissions(val extract: Boolean, val annotate: Boolean)
+data class ContentSelection(val page: Int, val start: Int, val end: Int, val text: String, val rects: List<ContentRect>)
+data class BookSearchResult(val hits: List<ContentSelection>, val hasText: Boolean, val failedPages: Int)
+
+internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () -> Unit,
+    extract: (P, Int) -> ContentPage): BookSearchResult {
+    val hits = mutableListOf<ContentSelection>()
+    var hasText = false
+    var failed = 0
+    for ((index, page) in pages.withIndex()) {
+        checkActive()
+        try {
+            val parsed = extract(page, index + 1)
+            if (parsed.text.isNotBlank()) hasText = true
+            hits += parsed.search(query, 100 - hits.size)
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed++
+        }
+        checkActive()
+        if (hits.size == 100) break
+    }
+    return BookSearchResult(hits, hasText, failed)
+}
+
+internal data class Glyph(val start: Int, val end: Int, val rect: ContentRect)
+class ContentPage internal constructor(val page: Int, val text: String, internal val glyphs: List<Glyph>, val links: List<ContentLink>) {
+    /** UTF-16 offsets, end exclusive. One rectangle per intersecting glyph, never across lines. */
+    fun select(start: Int, end: Int): ContentSelection? {
+        if (start !in 0 until end || end > text.length) return null
+        val a = if (start > 0 && text[start].isLowSurrogate() && text[start-1].isHighSurrogate()) start-1 else start
+        val b = if (end < text.length && text[end].isLowSurrogate() && text[end-1].isHighSurrogate()) end+1 else end
+        return ContentSelection(page,a,b,text.substring(a,b),glyphs.filter { it.start < b && it.end > a }.map { it.rect }.distinct())
+    }
+    fun selectAt(x: Float, y: Float, toX: Float = x, toY: Float = y): ContentSelection? {
+        val a = glyphs.firstOrNull { it.rect.contains(x,y) } ?: return null
+        val b = glyphs.firstOrNull { it.rect.contains(toX,toY) } ?: return null
+        return select(minOf(a.start,b.start),maxOf(a.end,b.end))
+    }
+    fun search(query: String, limit: Int = 100): List<ContentSelection> = buildList {
+        // Ignore layout whitespace for CJK queries, preserving the source offsets for copying.
+        val compact = query.any { Character.UnicodeScript.of(it.code) in cjk }
+        val indices = if (compact) text.indices.filterNot { text[it].isWhitespace() } else null
+        val hay = indices?.let { buildString { for (i in it) append(text[i]) } } ?: text
+        val needle = if (compact) query.filterNot(Char::isWhitespace) else query.trim()
+        if (needle.isBlank()) return@buildList
+        var from = 0
+        while (size < limit) {
+            val i = hay.indexOf(needle,from,ignoreCase = true); if (i < 0) break
+            from = i + needle.length
+            select(indices?.get(i) ?: i, indices?.get(from-1)?.plus(1) ?: from)?.let { add(it) }
+        }
+    }
+    private companion object { val cjk = setOf(Character.UnicodeScript.HAN, Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA, Character.UnicodeScript.HANGUL) }
+}
