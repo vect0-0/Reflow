@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- 仅系统选择器或持有文档授权的调用方可读取夹具。 -->
+        <provider
+            android:name="cn.yuegou.app.AcceptanceDocumentsProvider"
+            android:authorities="${applicationId}.acceptance.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS" >
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>
