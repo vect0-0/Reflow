@@ -4,7 +4,13 @@
 
 ## 在设备上试用
 
-安装 `app/build/outputs/apk/debug/app-debug.apk`（Android 8.0 / API 26 起）。从书架点「打开 PDF」，或在文件管理器用「打开方式」交给阅构。导入成功后可移走来源文件；书架只维护应用内副本。
+安装 Debug APK（Android 8.0 / API 26 起）。USB 连接一台已授权调试的真机，在仓库根目录执行：
+
+```sh
+"$HOME/Library/Android/sdk/platform-tools/adb" -d install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+`-d` 只选择 USB 真机，`-r` 为同签名覆盖安装；若签名不一致，请勿直接卸载，以免丢失阅读记录。默认进入最近阅读，从首页导入 PDF 或从系统文件管理器「打开方式」进入。授权目录只建索引，打开后才建立私有副本。
 
 在目标位置双指张开，拖动查看边缘。「适合宽度」回到当前页的默认倍率；点页码可跳页。退出后从书架续读只恢复页码，不恢复局部放大。「⋮ → 从书架移除」需要确认，不删除来源文件。
 
