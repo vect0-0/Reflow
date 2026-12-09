@@ -17,6 +17,12 @@ data class PdfRegion(val left: Float, val top: Float, val right: Float, val bott
     companion object { val FULL = PdfRegion(0f, 0f, 1f, 1f) }
 }
 
+/** Original page coordinates under the top-center of the viewport. */
+data class ReaderViewport(val page: Int, val x: Float, val y: Float, val zoom: Double) {
+    init { require(page > 0 && x in 0f..1f && y in 0f..1f && zoom.isFinite() && zoom > 0) }
+}
+data class PagePoint(val page: Int, val x: Float, val y: Float)
+
 data class PdfMark(val page: Int, val bounds: PdfRegion, val argb: Int = 0x66FFE345) {
     init { require(page >= 1) }
 }

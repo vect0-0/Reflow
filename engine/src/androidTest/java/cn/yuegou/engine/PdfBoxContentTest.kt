@@ -36,6 +36,46 @@ class PdfBoxContentTest {
             val r=hit.rects.first(); assertEquals(.5f,r.left,.001f);assertEquals(.1f,r.top,.001f); assertEquals("中",p.selectAt((r.left+r.right)/2,(r.top+r.bottom)/2)?.text)
         }
     }
+    @Test fun longPressAndHandleDragSelectRotatedChineseWithoutTappingOrScrolling() {
+        val inst=InstrumentationRegistry.getInstrumentation(); val file=fixture()
+        val session=PdfContentSession(ctx,file)
+        val parsed=kotlinx.coroutines.runBlocking { session.page(1) }
+        val initial=parsed.search("中").single(); val end=parsed.search("文").single()
+        val ready=java.util.concurrent.CountDownLatch(1); val pressed=java.util.concurrent.CountDownLatch(1)
+        var view:PdfView?=null; var taps=0; var text=""; var motions=0
+        var time=0L
+        fun touch(action:Int,x:Float,y:Float) {
+            val now=android.os.SystemClock.uptimeMillis(); if(action==0) time=now
+            android.view.MotionEvent.obtain(time,now,action,x,y,0).also { view!!.onTouchEvent(it); it.recycle() }
+        }
+        try {
+            inst.runOnMainSync { view=PdfView(ctx).apply {
+                layout(0,0,600,650); setCrop(PdfRegion(.1f,.05f,.9f,.95f)); open(file,1){ ready.countDown() }
+                onPageTap={_,_,_->taps++}; onReaderMotion={motions++}
+                onPageLongPress={_,x,y->setSelection(parsed,selectAtTouch(parsed,x,y)); pressed.countDown()}
+                onSelectionChanged={text=it?.text.orEmpty()}
+            } }
+            assertTrue(ready.await(8,java.util.concurrent.TimeUnit.SECONDS))
+            inst.runOnMainSync {
+                val r=initial.rects.single();val p=view!!.pageToScreen(1,(r.left+r.right)/2,(r.top+r.bottom)/2)!!
+                touch(0,p.x,p.y)
+            }
+            assertTrue(pressed.await(4,java.util.concurrent.TimeUnit.SECONDS))
+            inst.runOnMainSync {
+                val v=view!!;val a=initial.rects.single();val b=end.rects.single()
+                fun center(r:ContentRect)=v.pageToScreen(1,(r.left+r.right)/2,(r.top+r.bottom)/2)!!
+                val p=center(a);val q=center(b);touch(1,p.x,p.y)
+                assertNotNull(v.selectionBounds())
+                val tip=v.pageToScreen(1,a.right,a.bottom)!!;val dp=v.resources.displayMetrics.density
+                val x=tip.x+8*dp;val y=tip.y+9*dp
+                touch(0,x,y);touch(2,x+q.x-p.x,y+q.y-p.y);touch(1,x+q.x-p.x,y+q.y-p.y)
+                assertEquals("中文",text);assertEquals(0,taps);assertEquals(0,motions)
+                v.setSelection(null,null);assertNull(v.selectionBounds())
+            }
+        } finally { inst.runOnMainSync { view?.dispose() }; session.close(); file.delete() }
+        try { kotlinx.coroutines.runBlocking { session.page(1) }; fail("closed session returned a page") }
+        catch (_:java.util.concurrent.CancellationException) {}
+    }
     @Test fun restrictedDocumentStillHasNavigationButNoTextOrAnnotationPermission() {
         val file=fixture(); val encrypted=File.createTempFile("restricted",".pdf",ctx.cacheDir)
         PDDocument.load(file).use { d -> val access=AccessPermission().apply { setCanExtractContent(false);setCanModifyAnnotations(false) };d.protect(StandardProtectionPolicy("owner-secret","",access));d.save(encrypted) }

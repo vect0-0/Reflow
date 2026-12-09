@@ -85,6 +85,16 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private var wholePage = false
     /** 返回实际页码与未裁边原页归一化坐标；页间距不回调。 */
     var onPageTap: ((Int, Float, Float) -> Unit)? = null
+    var onPageLongPress: ((Int, Float, Float) -> Unit)? = null
+    var onReaderMotion: (() -> Unit)? = null
+    var onSelectionChanged: ((ContentSelection?) -> Unit)? = null
+    private var parsed: ContentPage? = null
+    private var selection: ContentSelection? = null
+    private var fixedGlyph: Glyph? = null
+    private var dragOffsetX = 0f
+    private var dragOffsetY = 0f
+    private var pendingAnchor: ReaderViewport? = null
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var zoom = 1.0
     private var x = 0.0
     private var y = 0.0
@@ -167,6 +177,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     fun open(file: File, page: Int, fdOpener: (() -> ParcelFileDescriptor)?, onPage: (Int) -> Unit) {
         check(!disposed)
         val id = ++generation
+        pendingAnchor = null; setSelection(null,null)
         stopFling()
         touching = false
         requested = page
@@ -204,7 +215,9 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                     originalRatios = ratios; pdfLayout = croppedLayout(ratios); pageCount = ratios.size; failed = errors
                     if (requested !in 1..pageCount) { invalidPage(); requested = 1 }
                     openingPage = requested - 1
-                    jump(requested)
+                    val saved = pendingAnchor
+                    pendingAnchor = null
+                    if (saved != null && saved.page in 1..pageCount) restoreViewport(saved) else jump(requested)
                 } }
             } catch (e: Exception) {
                 closeRenderer()
@@ -240,7 +253,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     fun setCrop(region: PdfRegion) {
         require(region.width >= .01f && region.height >= .01f) { "裁边至少保留原页宽高的 1%" }
         if (region == crop) return
-        val page = lastReported.takeIf { it > 0 } ?: requested
+        val saved = captureViewport()
         crop = region
         val ratios = originalRatios ?: return
         pdfLayout = croppedLayout(ratios)
@@ -248,7 +261,74 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val brokenPages = failed.toMutableSet()
         val active = inFlight
         clearRasterState(); failed = brokenPages; inFlight = active
-        jump(page)
+        if (saved != null) restoreViewport(saved) else jump(requested)
+    }
+
+    /** Local View pixels to uncropped, rotated page. Margins and page gaps are not hits. */
+    fun screenToPage(sx: Float, sy: Float): PagePoint? {
+        val m = pdfLayout ?: return null
+        if (sx !in 0f..width.toFloat() || sy !in 0f..height.toFloat()) return null
+        val i = m.pageAt(y + sy, paperWidth)
+        val u = ((x + sx) / paperWidth).toFloat()
+        val v = ((y + sy - m.top(i, paperWidth)) / m.height(i, paperWidth)).toFloat()
+        return if (u in 0f..1f && v in 0f..1f) PagePoint(i + 1, crop.originalX(u), crop.originalY(v)) else null
+    }
+
+    /** Does not clamp; offscreen original points stay offscreen. */
+    fun pageToScreen(page: Int, u: Float, v: Float): android.graphics.PointF? {
+        val m = pdfLayout ?: return null
+        if (page !in 1..m.count) return null
+        return android.graphics.PointF((crop.localX(u) * paperWidth - x).toFloat(),
+            (m.top(page-1, paperWidth) - y + crop.localY(v) * m.height(page-1, paperWidth)).toFloat())
+    }
+
+    private fun anchor(w: Double, viewWidth: Int): ReaderViewport? {
+        val m = pdfLayout ?: return null
+        val i = m.pageAt(y, w)
+        return ReaderViewport(i + 1, crop.originalX(((x + viewWidth / 2.0) / w).toFloat().coerceIn(0f,1f)),
+            crop.originalY(((y - m.top(i,w)) / m.height(i,w)).toFloat().coerceIn(0f,1f)), zoom)
+    }
+    fun captureViewport(): ReaderViewport? = anchor(paperWidth, width)
+    fun restoreViewport(value: ReaderViewport) {
+        val m = pdfLayout
+        if (m == null || width == 0 || height == 0) { pendingAnchor = value; return }
+        if (value.page !in 1..m.count) return
+        stopFling()
+        val i = value.page - 1
+        zoom = if (wholePage) fittedWidth(width,height,m.height(i,1.0))/width else value.zoom.coerceAtMost(8.0)
+        x = crop.localX(value.x) * paperWidth - width / 2.0
+        y = m.top(i,paperWidth) + crop.localY(value.y).coerceIn(0f,1f) * m.height(i,paperWidth)
+        update()
+    }
+
+    /** Initial long-press hit in normalized original-page coordinates; allow up to 8 screen dp. */
+    fun selectAtTouch(content: ContentPage, x: Float, y: Float): ContentSelection? {
+        val layout = pdfLayout ?: return null
+        if (content.page !in 1..layout.count || width <= 0 || height <= 0) return null
+        return content.touchSelection(x, y, (paperWidth / crop.width).toFloat(),
+            (layout.height(content.page - 1, paperWidth) / crop.height).toFloat(), 8f * density, crop)
+    }
+
+    /** Programmatic changes do not re-emit onSelectionChanged. Pass null/null to clear. */
+    fun setSelection(page: ContentPage?, selection: ContentSelection?) {
+        require(selection == null || selection.page == page?.page)
+        if (parsed === page && this.selection == selection) return
+        parsed = page; this.selection = selection
+        fixedGlyph = null
+        invalidate()
+    }
+
+    /** Visible selection bounds in View pixels, excluding handles. */
+    fun selectionBounds(): RectF? {
+        val s = selection ?: return null
+        val bounds = RectF()
+        for (r in s.rects) {
+            val a = pageToScreen(s.page,max(r.left,crop.left),max(r.top,crop.top)) ?: return null
+            val b = pageToScreen(s.page,min(r.right,crop.right),min(r.bottom,crop.bottom)) ?: return null
+            val box = RectF(a.x,a.y,b.x,b.y)
+            if (box.intersect(0f,0f,width.toFloat(),height.toFloat())) bounds.union(box)
+        }
+        return bounds.takeUnless { it.isEmpty }
     }
 
     fun setMarks(value: List<PdfMark>) { marks = value.groupBy { it.page }; invalidate() }
@@ -289,23 +369,18 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        val m = pdfLayout ?: return
+        if (pdfLayout == null || w <= 0 || h <= 0) return
         stopFling()
-        if (wholePage) { jump(lastReported.takeIf { it > 0 } ?: requested); return }
+        pendingAnchor?.let { pendingAnchor = null; restoreViewport(it); return }
         if (oldw <= 0 || oldh <= 0) { jump(requested); return }
         val before = max(1.0, (oldw * zoom).roundToInt().toDouble())
-        val i = m.pageAt(y, before)
-        val ratio = paperWidth / before
-        x = (x + oldw / 2.0) * ratio - w / 2.0
-        val center = min(m.height(i, before), y - m.top(i, before) + oldh / 2.0)
-        y = m.top(i, paperWidth) + (center * ratio - h / 2.0).coerceIn(0.0, m.height(i, paperWidth))
-        update()
+        anchor(before, oldw)?.let(::restoreViewport)
     }
 
     private var fx = 0f
     private var fy = 0f
     private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScaleBegin(d: ScaleGestureDetector): Boolean { fx = d.focusX; fy = d.focusY; return true }
+        override fun onScaleBegin(d: ScaleGestureDetector): Boolean { onReaderMotion?.invoke(); fx = d.focusX; fy = d.focusY; return true }
         override fun onScale(d: ScaleGestureDetector): Boolean {
             val m = pdfLayout ?: return false
             val before = paperWidth
@@ -323,6 +398,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (!pinch.isInProgress && e2.pointerCount == 1) {
                 if (dy != 0f) direction = if (dy > 0f) 1 else -1
+                onReaderMotion?.invoke()
                 x += dx; y += dy; update()
             }
             return true
@@ -346,13 +422,16 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             postInvalidateOnAnimation()
             return true
         }
-        override fun onSingleTapUp(e: MotionEvent): Boolean {
-            pdfLayout?.let { m ->
-                val i = m.pageAt(y + e.y, paperWidth)
-                val u = ((x + e.x) / paperWidth).toFloat()
-                val v = ((y + e.y - m.top(i, paperWidth)) / m.height(i, paperWidth)).toFloat()
-                if (u in 0f..1f && v in 0f..1f) onPageTap?.invoke(i + 1, crop.originalX(u), crop.originalY(v))
+        override fun onLongPress(e: MotionEvent) {
+            val callback = onPageLongPress ?: return
+            if (!multiTouch) screenToPage(e.x,e.y)?.let {
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                callback(it.page,it.x,it.y)
             }
+        }
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (multiTouch) return true
+            screenToPage(e.x,e.y)?.let { onPageTap?.invoke(it.page,it.x,it.y) }
             return performClick()
         }
     })
@@ -371,13 +450,86 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         update()
     }
 
+    private data class Handle(val start: Boolean, val tip: android.graphics.PointF, val cx: Float, val cy: Float)
+    private fun handles(): List<Handle> {
+        val s = selection ?: return emptyList()
+        return listOf(true,false).mapNotNull { start ->
+            val r = (if (start) s.rects.firstOrNull() else s.rects.lastOrNull()) ?: return@mapNotNull null
+            val u = if (start) r.left else r.right
+            if (u !in crop.left..crop.right || r.bottom !in crop.top..crop.bottom) return@mapNotNull null
+            val tip = pageToScreen(s.page,u,r.bottom) ?: return@mapNotNull null
+            if (tip.x !in 0f..width.toFloat() || tip.y !in 0f..height.toFloat()) return@mapNotNull null
+            Handle(start,tip,(tip.x + (if (start) -8 else 8)*density).coerceIn(0f,width.toFloat()),
+                (tip.y + 9*density).coerceIn(0f,height.toFloat()))
+        }
+    }
+    private fun startHandleDrag(e: MotionEvent): Boolean {
+        val s = selection ?: return false
+        val h = handles().filter { abs(it.cx-e.x)<=24*density && abs(it.cy-e.y)<=24*density }
+            .minByOrNull { Math.hypot((it.cx-e.x).toDouble(),(it.cy-e.y).toDouble()) } ?: return false
+        val glyphs = parsed?.glyphs ?: return false
+        fixedGlyph = (if (h.start) glyphs.lastOrNull { it.start < s.end && it.end > s.start }
+            else glyphs.firstOrNull { it.end > s.start && it.start < s.end }) ?: return false
+        val rect = if (h.start) s.rects.first() else s.rects.last()
+        val center = pageToScreen(s.page,(rect.left+rect.right)/2,(rect.top+rect.bottom)/2) ?: return false
+        dragOffsetX = center.x-e.x; dragOffsetY = center.y-e.y
+        parent?.requestDisallowInterceptTouchEvent(true)
+        return true
+    }
+    private var fingerX = 0f
+    private var fingerY = 0f
+    // Keep extending a single-page range even when its far endpoint is outside the viewport.
+    private val extendAtEdge = object : Runnable {
+        override fun run() {
+            val fixed = fixedGlyph ?: return
+            val m = pdfLayout ?: return
+            val i = (parsed?.page ?: return) - 1
+            val margin = 32f*density
+            fun step(p: Float, extent: Int): Double = when {
+                p < margin -> -((margin-p)/margin).coerceAtMost(1f)*12.0*density
+                p > extent-margin -> ((p-extent+margin)/margin).coerceAtMost(1f)*12.0*density
+                else -> 0.0
+            }
+            val oldX = x; val oldY = y
+            val minY = min(y,m.top(i,paperWidth)); val maxY = max(y,m.top(i,paperWidth)+m.height(i,paperWidth)-height)
+            x += step(fingerX,width); y = (y + step(fingerY,height)).coerceIn(minY,maxY)
+            update()
+            if (x != oldX || y != oldY) { moveHandle(fingerX,fingerY,fixed); postOnAnimation(this) }
+        }
+    }
+    private fun moveHandle(sx: Float, sy: Float, fixed: Glyph) {
+        val page = parsed ?: return
+        val m = pdfLayout ?: return
+        val i = page.page - 1; val h = m.height(i,paperWidth)
+        val u = crop.originalX(((x + sx + dragOffsetX) / paperWidth).toFloat())
+        val v = crop.originalY(((y + sy + dragOffsetY - m.top(i,paperWidth)) / h).toFloat())
+        val next = page.dragSelection(fixed,u,v,(h/paperWidth*crop.width/crop.height).toFloat()) ?: return
+        if (selection?.start != next.start || selection?.end != next.end) {
+            selection = next; invalidate(); onSelectionChanged?.invoke(next)
+        }
+    }
+
     override fun performClick(): Boolean { super.performClick(); return true }
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (disposed) return false
+        fixedGlyph?.let { fixed ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1) {
+                    fingerX = event.x; fingerY = event.y; moveHandle(fingerX,fingerY,fixed)
+                    removeCallbacks(extendAtEdge); postOnAnimation(extendAtEdge)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> removeCallbacks(extendAtEdge)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    fixedGlyph = null; touching = false; viewportChanged(); parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 stopFling(); touching = true; multiTouch = false
                 viewportChanged()
+                if (startHandleDrag(event)) return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> multiTouch = true
         }
@@ -477,6 +629,19 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 }
                 canvas.restoreToCount(save)
             }
+            selection?.takeIf { it.page == p.index+1 }?.let { s ->
+                val save = canvas.save()
+                canvas.clipRect((-x).toFloat(),p.top.toFloat(),(w-x).toFloat(),bottom.toFloat())
+                handlePaint.color = 0x665768EB
+                for (r in s.rects) canvas.drawRect((crop.localX(r.left)*w-x).toFloat(), (p.top+crop.localY(r.top)*p.height).toFloat(),
+                    (crop.localX(r.right)*w-x).toFloat(), (p.top+crop.localY(r.bottom)*p.height).toFloat(),handlePaint)
+                canvas.restoreToCount(save)
+            }
+        }
+        handlePaint.color = 0xff4954b8.toInt(); handlePaint.strokeWidth = 2*density
+        for (h in handles()) {
+            canvas.drawLine(h.tip.x,h.tip.y,h.cx,h.cy,handlePaint)
+            canvas.drawCircle(h.cx,h.cy,8*density,handlePaint)
         }
         pump(v)
     }
@@ -677,7 +842,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     override fun onDetachedFromWindow() {
         detached = true
         stopFling()
-        touching = false
+        touching = false; fixedGlyph = null
         staging = null
         super.onDetachedFromWindow()
     }
@@ -688,6 +853,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         stopFling()
         openingPage = null
         pdfLayout = null; originalRatios = null; marks = emptyMap(); onPageTap = null; report = null; pageCount = 0
+        parsed = null; selection = null; fixedGlyph = null; pendingAnchor = null
+        onPageLongPress = null; onReaderMotion = null; onSelectionChanged = null
         loading.show("")
         clearRasterState()
         viewportChanged()

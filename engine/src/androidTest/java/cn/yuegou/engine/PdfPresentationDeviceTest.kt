@@ -53,6 +53,23 @@ class PdfPresentationDeviceTest {
             checkFrame(300, 200)
             inst.runOnMainSync { view!!.layout(0, 0, 250, 300) }
             checkFrame(250, 300)
+            inst.runOnMainSync {
+                val v = view!!
+                // Cropped paper is centered (150 px wide); neither outer margin is a hit.
+                org.junit.Assert.assertNull(v.screenToPage(1f,150f))
+                val point = v.pageToScreen(1,.6f,.4f)!!
+                val back = v.screenToPage(point.x,point.y)!!
+                org.junit.Assert.assertEquals(.6f,back.x,.00001f)
+                org.junit.Assert.assertEquals(.4f,back.y,.00001f)
+                v.fit(); v.restoreViewport(ReaderViewport(1,.55f,.42f,1.8))
+                val before = v.captureViewport()!!
+                v.layout(0,0,195,195)
+                val after = v.captureViewport()!!
+                org.junit.Assert.assertEquals(before.page,after.page)
+                org.junit.Assert.assertEquals(before.x,after.x,.0001f)
+                org.junit.Assert.assertEquals(before.y,after.y,.0001f)
+                org.junit.Assert.assertEquals(before.zoom,after.zoom,.0001)
+            }
         } finally {
             inst.runOnMainSync { view?.dispose() }; pdf.delete()
         }

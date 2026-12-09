@@ -66,6 +66,43 @@ class ContentPage internal constructor(val page: Int, val text: String, internal
         val b = glyphs.firstOrNull { it.rect.contains(toX,toY) } ?: return null
         return select(minOf(a.start,b.start),maxOf(a.end,b.end))
     }
+    /** Initial touch only: distance to a visible glyph edge, measured in screen pixels. */
+    internal fun touchSelection(x: Float, y: Float, widthPx: Float, heightPx: Float,
+        radiusPx: Float, crop: PdfRegion): ContentSelection? {
+        if (x !in crop.left..crop.right || y !in crop.top..crop.bottom) return null
+        var best: Glyph? = null
+        var bestOnLine = false
+        var bestDistance = Float.POSITIVE_INFINITY
+        var exactSpace = false
+        for (glyph in glyphs) {
+            val r = glyph.rect
+            if (r.right <= crop.left || r.left >= crop.right || r.bottom <= crop.top || r.top >= crop.bottom) continue
+            val dx = (x - x.coerceIn(r.left, r.right)) * widthPx
+            val dy = (y - y.coerceIn(r.top, r.bottom)) * heightPx
+            val distance = dx * dx + dy * dy
+            if (distance > radiusPx * radiusPx) continue
+            if ((glyph.start until glyph.end).all { text[it].isWhitespace() }) {
+                if (distance == 0f) exactSpace = true
+                continue
+            }
+            if (distance == 0f) return select(glyph.start, glyph.end)
+            val onLine = dy == 0f
+            if ((onLine && !bestOnLine) || (onLine == bestOnLine && distance < bestDistance)) {
+                best = glyph; bestOnLine = onLine; bestDistance = distance
+            }
+        }
+        return if (exactSpace) null else best?.let { select(it.start, it.end) }
+    }
+
+    /** During a handle drag, whitespace snaps to the nearest glyph in screen-pixel distance. */
+    internal fun dragSelection(fixed: Glyph, x: Float, y: Float, aspect: Float): ContentSelection? {
+        val hit = glyphs.minByOrNull {
+            val dx = x - x.coerceIn(it.rect.left, it.rect.right)
+            val dy = (y - y.coerceIn(it.rect.top, it.rect.bottom)) * aspect
+            dx * dx + dy * dy
+        } ?: return null
+        return select(minOf(fixed.start, hit.start), maxOf(fixed.end, hit.end))
+    }
     fun search(query: String, limit: Int = 100): List<ContentSelection> = buildList {
         // Ignore layout whitespace for CJK queries, preserving the source offsets for copying.
         val compact = query.any { Character.UnicodeScript.of(it.code) in cjk }
