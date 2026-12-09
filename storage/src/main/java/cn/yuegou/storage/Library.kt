@@ -18,7 +18,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 
 /** 页码从 1 开始，与书架显示和阅读器跳页保持一致。 */
-data class Book(val id: String, val name: String, val page: Int, val pages: Int, val encrypted: Boolean = false)
+data class BookSource(val id: String, val name: String, val modifiedAt: Long?)
+
+data class Book(val id: String, val name: String, val page: Int, val pages: Int, val encrypted: Boolean = false,
+    val opened: Long = 0, val openedAt: Long? = null, val modifiedAt: Long? = null, val sources: List<BookSource> = emptyList())
 
 class Library(context: Context) {
     private val app = context.applicationContext
@@ -35,16 +38,21 @@ class Library(context: Context) {
 
     fun list(): List<Book> = synchronized(catalogLock) { books(null) }
 
-    private fun books(id: String?): List<Book> = db.readableDatabase.query(
-        "books", arrayOf("id", "name", "pages", "encrypted"), if (id == null) null else "id=?",
-        id?.let { arrayOf(it) }, null, null, "opened DESC"
-    ).use { rows -> buildList {
-        while (rows.moveToNext()) {
-            val key = rows.getString(0)
-            val pages = rows.getInt(2)
-            add(Book(key, rows.getString(1), positions.getInt(key, 1).coerceIn(1, pages), pages, rows.getInt(3) != 0))
+    private fun books(id: String?): List<Book> {
+        val sources = mutableMapOf<String, MutableList<BookSource>>()
+        val sql = db.readableDatabase
+        val args = id?.let { arrayOf(it) }
+        sql.query("book_sources", arrayOf("book_id","id","name","modified"), id?.let { "book_id=?" },args,null,null,"id").use { c ->
+            while (c.moveToNext()) sources.getOrPut(c.getString(0)) { mutableListOf() }.add(BookSource(c.getString(1),c.getString(2),if(c.isNull(3)) null else c.getLong(3)))
         }
-    } }
+        return sql.query("books", arrayOf("id","name","pages","encrypted","opened","opened_at"),id?.let { "id=?" },args,null,null,"opened DESC,id").use { c -> buildList {
+            while(c.moveToNext()) {
+                val key = c.getString(0); val pages = c.getInt(2); val links = sources[key].orEmpty()
+                add(Book(key,c.getString(1),positions.getInt(key,1).coerceIn(1,pages),pages,c.getInt(3)!=0,c.getLong(4),
+                    if(c.isNull(5)) null else c.getLong(5),links.mapNotNull { it.modifiedAt }.maxOrNull(),links))
+            }
+        } }
+    }
 
     suspend fun importPdf(uri: Uri, password: CharArray? = null): Book {
         val task = currentCoroutineContext()
@@ -53,6 +61,10 @@ class Library(context: Context) {
         val tmp = localWrite { File.createTempFile("import-", ".part", directory) }
         try {
             val name = displayName(uri)
+            val modified = sourceModified(uri)
+            val sourceId = if (android.provider.DocumentsContract.isDocumentUri(app, uri)) {
+                android.provider.DocumentsContract.buildDocumentUri(requireNotNull(uri.authority), android.provider.DocumentsContract.getDocumentId(uri)).toString()
+            } else uri.toString()
             val hash = runInterruptible(Dispatchers.IO) {
                 val digest = MessageDigest.getInstance("SHA-256")
                 source { resolver.openAssetFileDescriptor(uri, "r") ?: throw IOException("来源不可用") }.use { asset ->
@@ -88,7 +100,15 @@ class Library(context: Context) {
                 // 以刚验证过的副本替换旧文件，也能修复丢失或损坏的本地副本。
                 localWrite { android.system.Os.rename(tmp.path, target.path) }
                 try {
-                    save(hash, old?.name ?: name, count, encrypted)
+                    val sql = db.writableDatabase
+                    sql.transaction {
+                        save(hash, old?.name ?: name, count, encrypted)
+                        sql.execSQL("INSERT OR REPLACE INTO book_sources(id,book_id,name,modified,size) VALUES(?,?,?,?,?)",arrayOf<Any?>(sourceId,hash,name,modified,target.length()))
+                        // A favorite made before fingerprinting now follows the content, not the URI.
+                        sql.execSQL("INSERT OR IGNORE INTO item_flags(id,hidden,favorite) SELECT ?,0,0 FROM item_flags WHERE id=? AND favorite=1",arrayOf(hash,sourceId))
+                        sql.execSQL("UPDATE item_flags SET favorite=1 WHERE id=? AND EXISTS (SELECT 1 FROM item_flags WHERE id=? AND favorite=1)",arrayOf(hash,sourceId))
+                        sql.execSQL("UPDATE item_flags SET favorite=0 WHERE id=?",arrayOf(sourceId))
+                    }
                 } catch (e: Exception) {
                     if (old == null) target.delete()
                     throw e
@@ -96,7 +116,7 @@ class Library(context: Context) {
                 synchronized(progressLock) {
                     if (!positions.contains(hash)) positions.edit().putInt(hash, 1).apply()
                 }
-                return Book(hash, old?.name ?: name, positions.getInt(hash, 1).coerceIn(1, count), count, encrypted)
+                return books(hash).single()
             }
         } catch (e: Exception) {
             // 来源读取被取消时也可能抛出 IOException；优先保留取消语义。
@@ -113,7 +133,7 @@ class Library(context: Context) {
         if (!target.isFile) throw IOException("本地副本不存在，请重新导入")
         val (count, encrypted) = validate(target, password)
         save(id, book.name, count, encrypted)
-        book.copy(page = book.page.coerceIn(1, count), pages = count, encrypted = encrypted)
+        books(id).single()
     }
 
     fun progress(id: String, page: Int) = synchronized(progressLock) {
@@ -125,7 +145,11 @@ class Library(context: Context) {
     fun remove(id: String) = synchronized(catalogLock) {
         val target = file(id)
         if (target.exists() && !target.delete()) throw IOException("无法移除本地副本")
-        db.writableDatabase.delete("books", "id=?", arrayOf(id))
+        val sql = db.writableDatabase
+        sql.transaction {
+            sql.delete("books", "id=?", arrayOf(id))
+            sql.delete("item_flags", "id=?", arrayOf(id))
+        }
         synchronized(progressLock) { positions.edit().remove(id).apply() }
     }
 
@@ -134,10 +158,21 @@ class Library(context: Context) {
         // 用递增序号记录成功打开的顺序，不受时钟回拨或同一毫秒多次打开影响。
         val next = sql.compileStatement("SELECT COALESCE(MAX(opened), 0) + 1 FROM books").use { it.simpleQueryForLong() }
         val values = ContentValues().apply {
-            put("id", id); put("name", name); put("pages", count); put("opened", next); put("encrypted", encrypted)
+            put("id", id); put("name", name); put("pages", count); put("opened", next); put("opened_at",System.currentTimeMillis()); put("encrypted", encrypted)
         }
         // REPLACE 会触发外键级联删除；重开或重复导入必须保留书签和便签。
         if (sql.update("books", values, "id=?", arrayOf(id)) == 0) sql.insertOrThrow("books", null, values)
+    }
+
+    private fun sourceModified(uri: Uri): Long? {
+        if (uri.scheme == "file") return uri.path?.let { File(it).lastModified().takeIf { t -> t > 0 } }
+        val column = android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        return try {
+            resolver.query(uri,arrayOf(column),null,null,null)?.use { c ->
+                val index = c.getColumnIndex(column)
+                if (index >= 0 && c.moveToFirst() && !c.isNull(index)) c.getLong(index).takeIf { it > 0 } else null
+            }
+        } catch(e: RuntimeException) { if(e is CancellationException) throw e; null }
     }
 
     private fun displayName(uri: Uri): String {

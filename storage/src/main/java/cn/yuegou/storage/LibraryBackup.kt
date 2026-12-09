@@ -24,7 +24,9 @@ class LibraryBackup(context: Context) {
             ArchivedBook(b.id,b.name,b.pages,b.page,b.encrypted,flags?.first == true, flags?.second == true,
                 db.rows("SELECT page FROM bookmarks WHERE book_id=?",b.id) { it.getInt(0) },
                 db.rows("SELECT page,body FROM page_notes WHERE book_id=?",b.id) { it.getInt(0) to it.getString(1) }.toMap(),
-                db.rows("SELECT page,mark,seq,l,t,r,b FROM highlights WHERE book_id=?",b.id) { c -> ArchivedRect(c.getInt(0),c.getString(1),c.getInt(2),(3..6).map(c::getFloat)) })
+                db.rows("SELECT page,mark,seq,l,t,r,b FROM highlights WHERE book_id=?",b.id) { c -> ArchivedRect(c.getInt(0),c.getString(1),c.getInt(2),(3..6).map(c::getFloat)) },
+                annotations=db.rows("SELECT $ANNOTATION_COLUMNS FROM annotations WHERE book_id=?",b.id) { it.archivedAnnotation() },
+                openedAt=b.openedAt,extended=true)
         } }
     }
     suspend fun write(destination: Uri, includeOriginals: Boolean = true): Int = withContext(Dispatchers.IO) {
@@ -54,6 +56,7 @@ class LibraryBackup(context: Context) {
                                 missing += b.name; continue
                             }
                             matched++
+                            if(b.extended) db.delete("annotations","book_id=?",arrayOf(b.id))
                             for (table in listOf("bookmarks", "page_notes", "highlights")) db.delete(table,"book_id=?",arrayOf(b.id))
                         } else {
                             if (b.id in existing) { skipped++; continue }
@@ -67,6 +70,8 @@ class LibraryBackup(context: Context) {
                         b.bookmarks.forEach { db.execSQL("INSERT INTO bookmarks(book_id,page) VALUES(?,?)",arrayOf<Any>(b.id,it)) }
                         b.notes.forEach { (p,s) -> db.execSQL("INSERT INTO page_notes(book_id,page,body) VALUES(?,?,?)",arrayOf<Any>(b.id,p,s)) }
                         b.rects.forEach { r -> db.execSQL("INSERT INTO highlights(book_id,page,mark,seq,l,t,r,b) VALUES(?,?,?,?,?,?,?,?)",arrayOf<Any>(b.id,r.page,r.mark,r.seq,r.box[0],r.box[1],r.box[2],r.box[3])) }
+                        b.annotations.forEach { db.insertOrThrow("annotations",null,it.values(b.id)) }
+                        if(b.extended) db.execSQL("UPDATE books SET opened_at=? WHERE id=?",arrayOf<Any?>(b.openedAt,b.id))
                         previous[b.id] = if (positions.contains(b.id)) positions.getInt(b.id,1) else null
                         progress.putInt(b.id,b.page)
                     }; task.ensureActive(); if(previous.isNotEmpty()) { writingProgress = true; if (!progress.commit()) throw IOException("无法保存续读位置") }; RestoreResult(added,matched,skipped,missing)

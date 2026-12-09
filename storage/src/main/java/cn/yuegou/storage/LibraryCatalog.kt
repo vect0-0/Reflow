@@ -4,20 +4,37 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-internal class LibraryCatalog private constructor(context: Context) : SQLiteOpenHelper(context, NAME, null, 4) {
+internal class LibraryCatalog private constructor(context: Context) : SQLiteOpenHelper(context, NAME, null, 6) {
     override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE books (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, pages INTEGER NOT NULL, opened INTEGER NOT NULL, encrypted INTEGER NOT NULL DEFAULT 0)")
         addDiscoveryAndMarks(db)
         addHighlights(db)
+        addLinkedReading(db)
+        addAnnotationColor(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1..3 && newVersion == 4) { "不支持的书架版本" }
+        check(oldVersion in 1 until newVersion && newVersion in 5..6) { "不支持的书架版本" }
         if (oldVersion == 1) addDiscoveryAndMarks(db)
         if (oldVersion < 3) addHighlights(db)
-        db.execSQL("ALTER TABLE books ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 4) db.execSQL("ALTER TABLE books ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 5) addLinkedReading(db)
+        if (newVersion >= 6) addAnnotationColor(db)
+    }
+
+    private fun addAnnotationColor(db: SQLiteDatabase) = db.execSQL("ALTER TABLE annotations ADD COLUMN color INTEGER")
+
+    private fun addLinkedReading(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE folders(root TEXT NOT NULL REFERENCES roots(uri) ON DELETE CASCADE, path TEXT NOT NULL, PRIMARY KEY(root,path))")
+        db.execSQL("ALTER TABLE books ADD COLUMN opened_at INTEGER")
+        db.execSQL("CREATE TABLE book_sources (id TEXT PRIMARY KEY NOT NULL, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE, name TEXT NOT NULL, modified INTEGER, size INTEGER)")
+        db.execSQL("CREATE INDEX sources_book ON book_sources(book_id)")
+        db.execSQL("""CREATE TABLE annotations (book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            id TEXT NOT NULL, page INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, quote TEXT NOT NULL,
+            boxes BLOB NOT NULL, body TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(book_id,id))""")
+        db.execSQL("CREATE INDEX annotations_page ON annotations(book_id,page)")
     }
 
     private fun addHighlights(db: SQLiteDatabase) {

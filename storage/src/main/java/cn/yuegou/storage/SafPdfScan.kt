@@ -18,7 +18,7 @@ internal data class SafEntry(
 internal data class FoundPdf(val entry: SafEntry, val folder: String)
 
 /** 只遍历授权根的子文档；同一文档 ID 可能重复出现，也可能形成环。 */
-internal fun findPdfs(rootId: String, checkActive: () -> Unit, children: (String) -> Sequence<SafEntry>): List<FoundPdf> {
+internal fun findPdfs(rootId: String, checkActive: () -> Unit, onFolder: (String) -> Unit = {}, children: (String) -> Sequence<SafEntry>): List<FoundPdf> {
     val pending = ArrayDeque<Pair<String, String>>().apply { add(rootId to "") }
     val visited = mutableSetOf(rootId)
     val result = mutableListOf<FoundPdf>()
@@ -30,6 +30,7 @@ internal fun findPdfs(rootId: String, checkActive: () -> Unit, children: (String
             if (!visited.add(entry.documentId)) continue
             if (entry.mime == Document.MIME_TYPE_DIR) {
                 val path = if (folder.isEmpty()) entry.name else "$folder/${entry.name}"
+                onFolder(path)
                 pending.addLast(entry.documentId to path)
             } else if (!entry.virtual && (entry.mime.equals("application/pdf", ignoreCase = true) || entry.name.endsWith(".pdf", ignoreCase = true))) {
                 result += FoundPdf(entry, folder)
@@ -50,8 +51,8 @@ internal class SafPdfScan(private val resolver: ContentResolver) {
             } ?: throw IOException("无法读取授权目录")
     }
 
-    fun scan(tree: Uri, checkActive: () -> Unit): List<FoundPdf> =
-        findPdfs(DocumentsContract.getTreeDocumentId(tree), checkActive) { id -> children(tree, id, checkActive).asSequence() }
+    fun scan(tree: Uri, onFolder: (String) -> Unit, checkActive: () -> Unit): List<FoundPdf> =
+        findPdfs(DocumentsContract.getTreeDocumentId(tree), checkActive, onFolder) { id -> children(tree, id, checkActive).asSequence() }
 
     private fun children(tree: Uri, id: String, checkActive: () -> Unit): List<SafEntry> {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)

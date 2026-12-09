@@ -70,7 +70,8 @@ class LibraryTest {
         val local = library.file(book.id)
         assertArrayEquals(source.readBytes(), local.readBytes())
         assertFalse(assertThrows(PdfPasswordException::class.java) { library.reopen(book.id) }.wrongPassword)
-        assertEquals(book, library.reopen(book.id, pass))
+        val reopened = library.reopen(book.id, pass)
+        assertTrue(reopened.opened > book.opened)
         android.graphics.pdf.PdfRenderer(library.openReader(local, pass)).use { renderer ->
             assertEquals(2, renderer.pageCount)
             renderer.openPage(1).use { page ->
@@ -85,9 +86,28 @@ class LibraryTest {
         for (credential in listOf("read-pass", "test-owner")) {
             assertThrows(IOException::class.java) { runBlocking { library.importPdf(Uri.fromFile(restricted), credential.toCharArray()) } }
         }
-        assertEquals(listOf(book), library.list())
+        assertEquals(listOf(reopened), library.list())
         assertEquals(setOf(local.name), local.parentFile!!.list()!!.toSet())
         pass.fill('\u0000')
+    }
+
+    @Test fun upgradeV4PreservesLegacyRowsAndDoesNotInventAnchors() {
+        val db = android.database.sqlite.SQLiteDatabase.create(null)
+        db.use {
+            it.execSQL("CREATE TABLE books(id TEXT PRIMARY KEY,name TEXT,pages INTEGER,opened INTEGER,encrypted INTEGER)")
+            it.execSQL("CREATE TABLE roots(uri TEXT PRIMARY KEY,name TEXT)")
+            it.execSQL("CREATE TABLE page_notes(book_id TEXT,page INTEGER,body TEXT)")
+            it.execSQL("INSERT INTO books VALUES('old','旧书',4,9,0)")
+            it.execSQL("INSERT INTO page_notes VALUES('old',2,'无锚点')")
+            LibraryCatalog.get(app).onUpgrade(it,4,5)
+            it.rawQuery("SELECT opened,opened_at FROM books",null).use { c -> assertTrue(c.moveToFirst()); assertEquals(9,c.getInt(0)); assertTrue(c.isNull(1)) }
+            it.rawQuery("SELECT body FROM page_notes",null).use { c -> assertTrue(c.moveToFirst()); assertEquals("无锚点",c.getString(0)) }
+            it.rawQuery("SELECT id FROM annotations",null).use { c -> assertFalse(c.moveToFirst()) }
+            it.execSQL("INSERT INTO annotations VALUES('old','a',2,0,1,'x',zeroblob(16),NULL,11,12)")
+            LibraryCatalog.get(app).onUpgrade(it,5,6)
+            it.rawQuery("SELECT quote,updated,color FROM annotations WHERE id='a'",null).use { c -> assertTrue(c.moveToFirst()); assertEquals("x",c.getString(0)); assertEquals(12,c.getInt(1)); assertTrue(c.isNull(2)) }
+            it.rawQuery("SELECT id FROM book_sources",null).use { c -> assertFalse(c.moveToFirst()) }
+        }
     }
 
     @Test fun identityOrderingProgressAndRemoval() = runBlocking {
@@ -96,11 +116,11 @@ class LibraryTest {
         val alias = a.copyTo(File(sources, "alias.pdf"))
         val first = import(a)
         val expectedId = MessageDigest.getInstance("SHA-256").digest(a.readBytes()).joinToString("") { "%02x".format(it) }
-        assertEquals(Book(expectedId, "manual", 1, 3), first)
+        assertEquals(expectedId, first.id); assertEquals("manual",first.name); assertEquals(3,first.pages); assertEquals(1,first.page)
         library.progress(first.id, 2)
         val second = import(b)
         assertEquals(listOf(second.id, first.id), library.list().map { it.id })
-        assertEquals(first.copy(page = 2), import(alias))
+        val same = import(alias); assertEquals(first.id,same.id); assertEquals(2,same.page); assertEquals(2,same.sources.size)
         assertEquals(listOf(first.id, second.id), library.list().map { it.id })
         assertArrayEquals(alias.readBytes(), library.file(first.id).readBytes())
         a.delete(); alias.delete()
@@ -113,6 +133,48 @@ class LibraryTest {
         assertFalse(fresh.file(second.id).exists())
         fresh.remove(first.id)
         assertTrue(fresh.list().isEmpty())
+    }
+
+    @Test fun verifiedSourceSharesFavoriteAndRebindsWhenBytesChange() = runBlocking {
+        val flags = DirectoryLibrary(app); val source = pdf("mutable.pdf",1); val id = Uri.fromFile(source).toString()
+        flags.setFavorite(id,true)
+        val first = import(source)
+        assertTrue(first.id in flags.favoriteIds()); assertEquals(source.lastModified(),first.modifiedAt)
+        flags.setFavorite(id,false); assertFalse(first.id in flags.favoriteIds())
+        val changed = import(pdf("mutable.pdf",2)); assertNotEquals(first.id,changed.id)
+        assertEquals(listOf(id),changed.sources.map { it.id }); assertTrue(library.list().single { it.id==first.id }.sources.isEmpty())
+        flags.setFavorite(id,true); assertTrue(changed.id in flags.favoriteIds()); assertFalse(first.id in flags.favoriteIds())
+        flags.setFavorite(id,false)
+    }
+
+    @Test fun anchoredAnnotationHasStableIdentityAcrossEditsAndRejectsInvalidGeometry() = runBlocking {
+        val b = import(pdf("anchors.pdf",2)); val s=AnnotationStore(app); val rect=android.graphics.RectF(.1f,.2f,.3f,.4f)
+        val id=s.add(b.id,2,3,5,"正文",listOf(rect),"初稿"); s.edit(b.id,id,"修订")
+        val item=AnnotationStore(app).page(b.id,2).single(); assertEquals(id,item.id); assertEquals(listOf(rect),item.rects); assertEquals("修订",item.body)
+        assertNull(item.color)
+        assertThrows(IllegalStateException::class.java) { runBlocking { s.setColor("wrong-book",id,7) } }
+        s.setColor(b.id,id,0xff336699.toInt()); s.edit(b.id,id,"再次修订")
+        assertEquals(0xff336699.toInt(),AnnotationStore(app).page(b.id,2).single().color)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { s.add(b.id,2,0,1,"x", listOf(android.graphics.RectF(Float.NaN,0f,1f,1f))) } }
+        assertTrue(s.page(b.id,1).isEmpty()); assertEquals(1,s.page(b.id,2).size); s.remove(b.id,id); assertTrue(s.page(b.id,2).isEmpty())
+    }
+
+    @Test fun annotationBatchIsAtomicAcrossPagesAndDetectsConflicts() = runBlocking {
+        val book = import(pdf("batch.pdf", 2)); val store = AnnotationStore(app)
+        val box = listOf(android.graphics.RectF(.1f,.2f,.3f,.4f))
+        val session = AnnotationEditSession()
+        val a = session.add(1, 0, 1, "a", box); val b = session.add(2, 0, 1, "b", box, "备注")
+        store.commit(book.id, session.diff()); session.clear()
+        assertEquals(listOf(a), store.page(book.id, 1)); assertEquals(listOf(b), store.page(book.id, 2))
+        session.remove(a); session.setColor(b, 3); val c = session.add(1, 0, 1, "c", box)
+        val invalid = session.add(3, 0, 1, "越界", box)
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { store.commit(book.id, session.diff()) } }
+        assertEquals(listOf(a), store.page(book.id, 1)); assertEquals(listOf(b), store.page(book.id, 2))
+        session.remove(invalid); store.commit(book.id, session.diff()); session.clear()
+        assertEquals(listOf(c), store.page(book.id, 1)); assertEquals(3, store.page(book.id, 2).single().color)
+        session.remove(c); session.remove(b) // stale baseline after recoloring
+        assertThrows(IllegalStateException::class.java) { runBlocking { store.commit(book.id, session.diff()) } }
+        assertEquals(listOf(c), store.page(book.id, 1)); assertEquals(3, store.page(book.id, 2).single().color)
     }
 
     @Test fun readingMarksSurviveReopenAndReimportButNotRemoval() = runBlocking {
@@ -199,7 +261,7 @@ class LibraryTest {
 
     @Test fun failedOpensLeaveOrderAndStorageUntouched() = runBlocking {
         val first = import(pdf("first.pdf", 2))
-        val second = import(pdf("second.pdf", 1))
+        var second = import(pdf("second.pdf", 1))
         val cases = listOf(
             File(sources, "missing.pdf") to "来源",
             File(sources, "fake.pdf").apply { writeText("not a pdf") } to "不是有效",
@@ -216,7 +278,7 @@ class LibraryTest {
             val names = library.file(first.id).parentFile!!.list()!!.toSet()
             assertEquals(setOf("${first.id}.pdf", "${second.id}.pdf"), names)
             // 失败之后立即尝试有效文档，覆盖 Android 8 进程级 PDFium 错误残留。
-            assertEquals(second, library.reopen(second.id))
+            second = library.reopen(second.id)
         }
         library.file(first.id).delete()
         try { library.reopen(first.id); fail("Missing copy") } catch (e: IOException) {

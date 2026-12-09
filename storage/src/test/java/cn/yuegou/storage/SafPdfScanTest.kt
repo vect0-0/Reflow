@@ -13,17 +13,20 @@ class SafPdfScanTest {
         val second = entry("file-b", "Same.PDF", null)
         val noExtension = entry("mime", "Manual", "APPLICATION/PDF")
         val children = mapOf(
-            "root" to listOf(dir("sub", "文档"), first, entry("txt", "text.txt", "text/plain")),
+            "root" to listOf(dir("sub", "文档"), dir("empty", "空目录"), first, entry("txt", "text.txt", "text/plain")),
             "sub" to listOf(dir("root", "cycle"), second, noExtension, first, dir("deep", "子目录"),
                 entry("virtual", "Virtual.pdf", "application/pdf", virtual = true)),
+            "empty" to emptyList(),
             "deep" to listOf(entry("file-c", "Third.pdf", "application/pdf")),
             "outside" to listOf(entry("ungranted", "Outside.pdf", "application/pdf")),
         )
         val queried = mutableListOf<String>()
-        val found = findPdfs("root", {}) { id -> queried.add(id); children.getValue(id).asSequence() }
-        assertEquals(listOf("root", "sub", "deep"), queried)
+        val folders=mutableListOf<String>()
+        val found = findPdfs("root", {}, { folders.add(it) }) { id -> queried.add(id); children.getValue(id).asSequence() }
+        assertEquals(listOf("root", "sub", "empty", "deep"), queried)
         assertEquals(listOf("file-a", "file-b", "mime", "file-c"), found.map { it.entry.documentId })
         assertEquals(listOf("", "文档", "文档", "文档/子目录"), found.map { it.folder })
+        assertEquals(listOf("文档","空目录","文档/子目录"),folders)
         assertEquals(42L, found.first().entry.size)
     }
 

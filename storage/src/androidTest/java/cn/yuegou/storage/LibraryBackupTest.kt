@@ -21,6 +21,7 @@ class LibraryBackupTest {
         try {
             val src=pdf("archive.pdf",android.graphics.Color.BLUE); val a=lib.importPdf(Uri.fromFile(src)); created+=a.id
             lib.progress(a.id,2); marks.setBookmark(a.id,1,true); marks.setNote(a.id,2,"备份便签"); highlights.add(a.id,1,listOf(RectF(.1f,.2f,.3f,.4f)))
+            val annotations=AnnotationStore(ctx); val annotation=annotations.add(a.id,2,0,2,"正文",listOf(RectF(.1f,.2f,.3f,.4f)),"正文批注",0x80402010.toInt())
             val output=File(tmp,"shelf.rfb"); backups.write(Uri.fromFile(output)); lib.remove(a.id)
             val old=lib.importPdf(Uri.fromFile(pdf("old.pdf",android.graphics.Color.RED))); created+=old.id
             marks.setNote(old.id,1,"保持原样"); val before=lib.list(); val original=lib.file(old.id).readBytes()
@@ -29,10 +30,11 @@ class LibraryBackupTest {
             assertTrue(failed); assertEquals(before,lib.list()); assertArrayEquals(original,lib.file(old.id).readBytes()); assertEquals("保持原样",marks.notes(old.id).single().text)
             assertEquals(1,backups.restore(Uri.fromFile(output))); assertArrayEquals(src.readBytes(),lib.file(a.id).readBytes()); assertEquals(2,lib.list().single { it.id==a.id }.page)
             assertEquals(listOf(1),marks.bookmarks(a.id)); assertEquals("备份便签",marks.notes(a.id).single().text); assertEquals(listOf(RectF(.1f,.2f,.3f,.4f)),highlights.page(a.id,1))
+            assertEquals(annotation,annotations.page(a.id,2).single().id); assertEquals("正文批注",annotations.page(a.id,2).single().body); assertEquals(0x80402010.toInt(),annotations.page(a.id,2).single().color)
             marks.setNote(a.id,2,"更新后"); assertEquals(0,backups.restore(Uri.fromFile(output))); assertEquals("更新后",marks.notes(a.id).single().text)
 
             val records = Uri.fromFile(File(tmp,"records.rfb")); backups.write(records,includeOriginals=false)
-            lib.remove(old.id); marks.setNote(a.id,2,"本机便签"); marks.setBookmark(a.id,1,false); lib.progress(a.id,1)
+            annotations.edit(a.id,annotation,"修改"); annotations.setColor(a.id,annotation,0); lib.remove(old.id); marks.setNote(a.id,2,"本机便签"); marks.setBookmark(a.id,1,false); lib.progress(a.id,1)
             val db = LibraryCatalog.get(ctx).writableDatabase
             // Fail after deleting local rows, not just before the transaction during decoding.
             db.execSQL("CREATE TRIGGER fail_restore BEFORE INSERT ON page_notes WHEN NEW.book_id='${a.id}' BEGIN SELECT RAISE(ABORT,'injected failure'); END")
@@ -45,6 +47,7 @@ class LibraryBackupTest {
             val namesake = lib.importPdf(Uri.fromFile(pdf("old.pdf",android.graphics.Color.GREEN))); created += namesake.id
             assertNotEquals(old.id,namesake.id); marks.setNote(namesake.id,1,"不同原件")
             val restored = backups.restoreDetailed(records)
+            assertEquals("正文批注",annotations.page(a.id,2).single().body); assertEquals(0x80402010.toInt(),annotations.page(a.id,2).single().color)
             assertEquals("不同原件",marks.notes(namesake.id).single().text)
             assertEquals(0,restored.added); assertTrue(restored.matched >= 1); assertTrue(old.name in restored.missing)
             assertFalse(lib.file(old.id).exists()); assertFalse(lib.list().any { it.id==old.id }); assertEquals("更新后",marks.notes(a.id).single().text)

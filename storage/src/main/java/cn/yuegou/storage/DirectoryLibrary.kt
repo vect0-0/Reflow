@@ -27,6 +27,7 @@ data class IndexedPdf(
     val modifiedAt: Long?,
     val hidden: Boolean,
     val favorite: Boolean,
+    val bookId: String? = null,
 )
 
 class DirectoryLibrary(context: Context) {
@@ -98,7 +99,8 @@ class DirectoryLibrary(context: Context) {
         directoryChanges.withLock {
             if (!hasRoot(uri) || uri !in readableGrants()) throw IOException("请先授权此目录")
             val name = scanner.rootName(uri)
-            val found = scanner.scan(uri) { ensureActive() }
+            val folders = mutableSetOf<String>()
+            val found = scanner.scan(uri,{ folders.add(it) }) { ensureActive() }
             if (uri !in readableGrants()) throw IOException("目录读授权已撤销")
             val root = uri.toString()
             val sql = db.writableDatabase
@@ -106,10 +108,16 @@ class DirectoryLibrary(context: Context) {
                 ensureActive()
                 sql.update("roots", ContentValues().apply { put("name", name) }, "uri=?", arrayOf(root))
                 sql.delete("indexed_pdfs", "root=?", arrayOf(root))
+                sql.delete("folders","root=?",arrayOf(root))
+                for (folder in folders) {
+                    ensureActive(); sql.execSQL("INSERT INTO folders(root,path) VALUES(?,?)",arrayOf(root,folder))
+                }
                 for ((entry, folder) in found) {
                     ensureActive()
                     val child = DocumentsContract.buildDocumentUriUsingTree(uri, entry.documentId)
                     val id = DocumentsContract.buildDocumentUri(requireNotNull(uri.authority), entry.documentId).toString()
+                    // A changed provider timestamp invalidates the last verified identity. Keep the old local book intact.
+                    sql.execSQL("DELETE FROM book_sources WHERE id=? AND (modified<>? OR size<>?)",arrayOf<Any?>(id,entry.modified,entry.size))
                     sql.insertOrThrow("indexed_pdfs", null, ContentValues().apply {
                         put("root", root); put("id", id); put("uri", child.toString())
                         put("name", entry.name); put("folder", folder)
@@ -122,14 +130,27 @@ class DirectoryLibrary(context: Context) {
         }
     }
 
+    /** Includes empty folders after a refresh; also handles legacy scan snapshots without a rescan. */
+    suspend fun folders(rootUri: Uri): List<String> = withContext(Dispatchers.IO) {
+        if(rootUri !in readableGrants()) return@withContext emptyList()
+        val key = rootUri.toString()
+        db.readableDatabase.rawQuery("SELECT path FROM folders WHERE root=? UNION SELECT folder FROM indexed_pdfs WHERE root=?",arrayOf(key,key)).use { c -> buildSet {
+            while(c.moveToNext()) {
+                ensureActive(); var path=c.getString(0)
+                while(path.isNotEmpty()) { add(path); path=path.substringBeforeLast('/', "") }
+            }
+        }.sorted() }
+    }
+
     /** 仅返回仍有持久授权的根。重叠根可能包含同一个 id，请使用 (rootUri, id) 作为列表项键。 */
     suspend fun list(query: String = "", includeHidden: Boolean = false, favoritesOnly: Boolean = false): List<IndexedPdf> =
         withContext(Dispatchers.IO) {
             val granted = readableGrants()
             val term = query.trim()
             db.readableDatabase.rawQuery("""SELECT p.id, p.uri, p.root, r.name, p.name, p.folder, p.size, p.modified,
-                COALESCE(f.hidden, 0), COALESCE(f.favorite, 0)
+                COALESCE(f.hidden, 0), COALESCE(content.favorite, f.favorite, 0), link.book_id
                 FROM indexed_pdfs p JOIN roots r ON p.root=r.uri LEFT JOIN item_flags f ON p.id=f.id
+                LEFT JOIN book_sources link ON link.id=p.id LEFT JOIN item_flags content ON content.id=link.book_id
                 ORDER BY p.name COLLATE NOCASE, p.root, p.id""", null).use { rows ->
                 buildList {
                     while (rows.moveToNext()) {
@@ -143,7 +164,7 @@ class DirectoryLibrary(context: Context) {
                         val folder = rows.getString(5)
                         if (term.isNotEmpty() && !name.contains(term, true) && !"$rootName/$folder".contains(term, true)) continue
                         add(IndexedPdf(rows.getString(0), Uri.parse(rows.getString(1)), root, rootName, name, folder,
-                            if (rows.isNull(6)) null else rows.getLong(6), if (rows.isNull(7)) null else rows.getLong(7), hidden, favorite))
+                            if (rows.isNull(6)) null else rows.getLong(6), if (rows.isNull(7)) null else rows.getLong(7), hidden, favorite, rows.getString(10)))
                     }
                 }
             }
@@ -151,7 +172,7 @@ class DirectoryLibrary(context: Context) {
 
     suspend fun setHidden(id: String, hidden: Boolean) = setFlag(id, "hidden", hidden)
 
-    /** id 可传 IndexedPdf.id 或本地 Book.id；两种身份独立。 */
+    /** id 可传 IndexedPdf.id 或本地 Book.id；已验证的来源共享内容收藏。 */
     suspend fun setFavorite(id: String, favorite: Boolean) = setFlag(id, "favorite", favorite)
 
     suspend fun favoriteIds(): Set<String> = withContext(Dispatchers.IO) {
@@ -160,9 +181,10 @@ class DirectoryLibrary(context: Context) {
         }
     }
 
-    private suspend fun setFlag(id: String, column: String, enabled: Boolean): Unit = withContext(Dispatchers.IO) {
+    private suspend fun setFlag(inputId: String, column: String, enabled: Boolean): Unit = withContext(Dispatchers.IO) {
         val sql = db.writableDatabase
         sql.transaction {
+            val id = if (column == "favorite") sql.rawQuery("SELECT book_id FROM book_sources WHERE id=?",arrayOf(inputId)).use { if(it.moveToFirst()) it.getString(0) else inputId } else inputId
             if (sql.update("item_flags", ContentValues().apply { put(column, enabled) }, "id=?", arrayOf(id)) == 0 && enabled) {
                 sql.insertOrThrow("item_flags", null, ContentValues().apply {
                     put("id", id); put("hidden", false); put("favorite", false); put(column, true)
