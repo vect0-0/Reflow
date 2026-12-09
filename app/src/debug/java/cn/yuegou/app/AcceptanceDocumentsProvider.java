@@ -18,8 +18,10 @@ import java.io.InputStream;
 public final class AcceptanceDocumentsProvider extends DocumentsProvider {
     private static final String ROOT = "fixtures";
     private static final String PDF = "fifteen-pages";
+    private static final String SAMPLES = "selection-fixtures";
     private static final String LOCKED = "password-required";
     private static String asset(String id) throws FileNotFoundException {
+        if ("selection".equals(id)) return "reflow-selection.pdf";
         if (PDF.equals(id)) return "reflow-acceptance-15.pdf";
         if (LOCKED.equals(id)) return "reflow-acceptance-locked.pdf";
         throw new FileNotFoundException();
@@ -46,24 +48,27 @@ public final class AcceptanceDocumentsProvider extends DocumentsProvider {
     }
 
     private void addDocument(MatrixCursor result, String id) throws FileNotFoundException {
-        boolean dir = ROOT.equals(id);
+        boolean dir = ROOT.equals(id) || SAMPLES.equals(id);
         result.newRow().add(Document.COLUMN_DOCUMENT_ID, id)
-                .add(Document.COLUMN_DISPLAY_NAME, dir ? "Reflow fixtures" : asset(id))
+                .add(Document.COLUMN_DISPLAY_NAME, dir ? (ROOT.equals(id) ? "Reflow fixtures" : "Selection samples") : asset(id))
                 .add(Document.COLUMN_MIME_TYPE, dir ? Document.MIME_TYPE_DIR : "application/pdf")
                 .add(Document.COLUMN_FLAGS, 0).add(Document.COLUMN_SIZE, dir ? null : source(id).length());
     }
 
     @Override public Cursor queryChildDocuments(String parent, String[] projection, String sortOrder)
             throws FileNotFoundException {
-        if (!ROOT.equals(parent)) throw new FileNotFoundException();
         MatrixCursor result = new MatrixCursor(projection == null ? DOC_COLUMNS : projection);
+        if (SAMPLES.equals(parent)) { addDocument(result, "selection"); return result; }
+        if (!ROOT.equals(parent)) throw new FileNotFoundException();
         addDocument(result, PDF);
         addDocument(result, LOCKED);
+        addDocument(result, SAMPLES);
         return result;
     }
 
     @Override public boolean isChildDocument(String parent, String child) {
-        return ROOT.equals(parent) && (PDF.equals(child) || LOCKED.equals(child));
+        return (ROOT.equals(parent) && (PDF.equals(child) || LOCKED.equals(child) || SAMPLES.equals(child) || "selection".equals(child)))
+                || (SAMPLES.equals(parent) && "selection".equals(child));
     }
 
     @Override public synchronized ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal)

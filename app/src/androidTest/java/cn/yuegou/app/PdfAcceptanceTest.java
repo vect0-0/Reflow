@@ -53,19 +53,21 @@ public class PdfAcceptanceTest {
 
     private void removePrompt() {
         // 仅操作夹具对应的菜单，不触碰书架中的其他文档。
-        UiObject2 row = text(FILE);
-        while (row != null) {
-            UiObject2 menu = row.findObject(By.desc("更多操作"));
-            if (menu != null) {
-                assertEquals("Ambiguous fixture menu", 1, row.findObjects(By.desc("更多操作")).size());
-                menu.click();
-                text("从书架移除").click();
-                text("取消");
-                return;
+        // Compose may flatten the card into siblings. Match the overflow whose vertical
+        // bounds intersect this title's center, then verify the dialog names our fixture.
+        int titleY = text(FILE).getVisibleCenter().y;
+        UiObject2 match = null;
+        for (UiObject2 menu : device.findObjects(By.desc("更多操作"))) {
+            android.graphics.Rect b = menu.getVisibleBounds();
+            if (b.top <= titleY && titleY < b.bottom) {
+                assertNull("Ambiguous fixture menu", match); match = menu;
             }
-            row = row.getParent();
         }
-        fail("Missing menu for " + FILE);
+        assertNotNull("Missing menu for " + FILE, match);
+        match.click();
+        text("从书架移除").click();
+        get(By.textContains("《" + FILE + "》"));
+        text("取消");
     }
 
     private void confirmRemoval() {
@@ -90,11 +92,28 @@ public class PdfAcceptanceTest {
 
     @After public void closeActivity() { if (activity != null) activity.close(); }
 
+    // The integrated reader starts immersive. A bounded tap on blank page space reveals chrome.
+    private void readerPage(String label) {
+        assertTrue("Picker did not leave shelf", device.wait(Until.gone(By.text("打开 PDF")), TIMEOUT));
+        device.waitForIdle();
+        for (int i = 0; i < 4 && !device.hasObject(By.text("导航")); i++) {
+            UiObject2 education = device.findObject(By.pkg("com.android.systemui").text(Pattern.compile("Got it|知道了", Pattern.CASE_INSENSITIVE)));
+            if (education != null) education.click();
+            device.click(device.getDisplayWidth() * 4 / 5, device.getDisplayHeight() / 2);
+            device.wait(Until.hasObject(By.text("导航")), 1400);
+        }
+        assertTrue("Reader toolbar was not shown", device.hasObject(By.text("导航")));
+        if (!device.wait(Until.hasObject(By.text(label)), TIMEOUT)) {
+            UiObject2 count = device.findObject(By.text(Pattern.compile("[0-9]+ / [0-9]+")));
+            fail("Expected reader page " + label + "; observed " + (count == null ? "no counter" : count.getText()));
+        }
+    }
+
     private void openView() {
         Uri uri = DocumentsContract.buildDocumentUri(app.getPackageName() + ".acceptance.documents", "fifteen-pages");
         launch(new Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
-        text("1 / 15");
+        readerPage("1 / 15");
     }
 
     private void backToShelf() {
@@ -110,14 +129,18 @@ public class PdfAcceptanceTest {
         text("1 / 15").click();
         get(By.clazz("android.widget.EditText")).setText("12");
         text("跳转").click();
-        text("12 / 15");
+        readerPage("12 / 15");
         text("适合宽度").click();
-        text("12 / 15");
+        readerPage("12 / 15");
         backToShelf();
         removePrompt();
         text("取消").click();
-        text(FILE).click();
-        text("12 / 15");
+        assertTrue("Removal dialog still present", device.wait(Until.gone(By.text("取消")), TIMEOUT));
+        // Separate a progress persistence failure from a card/panel interaction failure.
+        get(By.textContains("第 12 / 15 页"));
+        text("继续阅读 ›").click();
+        assertTrue("Continue card did not enter the reader", device.wait(Until.gone(By.text("打开 PDF")), TIMEOUT));
+        readerPage("12 / 15");
         text("适合宽度");
         backToShelf();
         removePrompt();
@@ -187,17 +210,15 @@ public class PdfAcceptanceTest {
 
     @Test public void pickSearchLocateAndCancelExport() {
         selectFixture(FILE);
-        text("1 / 15");
-        text("工具").click();
-        text("文档工具").click();
+        readerPage("1 / 15");
         text("搜索").click();
         get(By.clazz("android.widget.EditText")).setText("12");
         text("搜索全文").click();
         text("找到 1 处");
         get(By.textStartsWith("第 12 页 · ")).click();
-        text("12 / 15");
-        text("工具").click();
-        text("文件工具").click();
+        readerPage("12 / 15");
+        text("更多").click();
+        text("分享、导出与打印").click();
         text("PDF 文件工具");
         text("导出原件").click();
         get(By.pkg(Pattern.compile(".*\\.documentsui")).depth(0));
@@ -205,7 +226,7 @@ public class PdfAcceptanceTest {
         text("PDF 文件工具");
         assertFalse(device.hasObject(By.text("已导出 PDF 原件")));
         text("关闭").click();
-        text("12 / 15");
+        readerPage("12 / 15");
         backToShelf();
         removePrompt();
         confirmRemoval();
@@ -213,7 +234,7 @@ public class PdfAcceptanceTest {
 
     @Test public void selectFixtureInSystemPicker() {
         selectFixture(FILE);
-        text("1 / 15");
+        readerPage("1 / 15");
         backToShelf();
         removePrompt();
         confirmRemoval();
