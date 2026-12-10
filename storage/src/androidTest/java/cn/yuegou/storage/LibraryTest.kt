@@ -83,12 +83,33 @@ class LibraryTest {
             }
         }
         val restricted = locked(pdf("secret.pdf", 1), "no-copy.pdf", true)
+        val allowed = library.importPdf(Uri.fromFile(restricted), pass)
         for (credential in listOf("read-pass", "test-owner")) {
-            assertThrows(IOException::class.java) { runBlocking { library.importPdf(Uri.fromFile(restricted), credential.toCharArray()) } }
+            val reopenedRestricted = library.reopen(allowed.id, credential.toCharArray())
+            assertTrue(reopenedRestricted.encrypted)
+            android.graphics.pdf.PdfRenderer(library.openReader(library.file(allowed.id), credential.toCharArray())).use {
+                assertEquals(1, it.pageCount)
+            }
         }
-        assertEquals(listOf(reopened), library.list())
-        assertEquals(setOf(local.name), local.parentFile!!.list()!!.toSet())
+        assertArrayEquals(restricted.readBytes(), library.file(allowed.id).readBytes())
+        assertThrows(IllegalStateException::class.java) { WorkingPdfStore(app).stage(allowed) }
+        assertEquals(setOf(allowed.id,reopened.id), library.list().map { it.id }.toSet())
+        assertEquals(setOf(local.name,library.file(allowed.id).name), local.parentFile!!.list()!!.toSet())
         pass.fill('\u0000')
+    }
+
+    @Test fun staleWholePageNoteRollsBackTextChangesInSameBatch() = runBlocking {
+        val book = import(pdf("legacy-note.pdf",1)); val marks=ReadingMarks(app); val store=AnnotationStore(app)
+        marks.setNote(book.id,1,"原文"); val edits=AnnotationEditSession()
+        edits.add(1,0,1,"甲",listOf(android.graphics.RectF(.1f,.1f,.2f,.2f)))
+        assertThrows(IllegalStateException::class.java) { runBlocking {
+            store.commit(book.id,edits.diff(),listOf(PageNoteChange(1,"过期","修改")))
+        } }
+        assertTrue(store.page(book.id,1).isEmpty()); assertEquals("原文",marks.notes(book.id).single().text)
+        store.commit(book.id,edits.diff(),listOf(PageNoteChange(1,"原文","修改")))
+        assertEquals(1,store.page(book.id,1).size); assertEquals("修改",marks.notes(book.id).single().text)
+        store.commit(book.id,emptyList(),listOf(PageNoteChange(1,"修改",null)))
+        assertTrue(marks.notes(book.id).isEmpty())
     }
 
     @Test fun upgradeV4PreservesLegacyRowsAndDoesNotInventAnchors() {
@@ -108,6 +129,143 @@ class LibraryTest {
             it.rawQuery("SELECT quote,updated,color FROM annotations WHERE id='a'",null).use { c -> assertTrue(c.moveToFirst()); assertEquals("x",c.getString(0)); assertEquals(12,c.getInt(1)); assertTrue(c.isNull(2)) }
             it.rawQuery("SELECT id FROM book_sources",null).use { c -> assertFalse(c.moveToFirst()) }
         }
+    }
+
+    @Test fun upgradeV7SplitsCommentsWithoutRekeyingHighlightsOrInventingBylines() {
+        android.database.sqlite.SQLiteDatabase.create(null).use { db ->
+            db.execSQL("CREATE TABLE annotations(book_id TEXT,id TEXT,page INTEGER,start INTEGER,end INTEGER,quote TEXT,boxes BLOB,body TEXT,created INTEGER,updated INTEGER,color INTEGER,PRIMARY KEY(book_id,id))")
+            db.execSQL("INSERT INTO annotations VALUES('book','original',2,14,16,'原句',zeroblob(16),'旧评论',11,12,?)",arrayOf(0x66559933))
+            db.execSQL("INSERT INTO annotations VALUES('book','plain',2,0,1,'x',zeroblob(16),NULL,5,6,NULL)")
+            LibraryCatalog.get(app).onUpgrade(db,7,8)
+            val rows = db.rawQuery("SELECT $ANNOTATION_COLUMNS FROM annotations ORDER BY id",null).use { c ->
+                buildMap { while (c.moveToNext()) { val row = c.storedTextAnnotation(); put(row.id,row) } }
+            }
+            assertEquals(setOf("original","legacy-discussion:original","plain"),rows.keys)
+            val highlight = rows.getValue("original"); val root = rows.getValue("legacy-discussion:original")
+            assertNull(highlight.body); assertEquals("highlight",highlight.kind); assertEquals(0x66559933,highlight.color)
+            assertEquals("discussion",root.kind); assertEquals("旧评论",root.body); assertEquals("原句",root.quote)
+            assertEquals(14,root.start); assertEquals(16,root.end); assertEquals(11L,root.created); assertEquals(12L,root.updated)
+            assertArrayEquals(highlight.boxes,root.boxes); assertNull(root.author); assertNull(root.parentId)
+            assertNull(rows.getValue("plain").color)
+        }
+    }
+
+    @Test fun workingRevisionsKeepOriginalsAndRemapAllReadingState() = runBlocking {
+        val original = pdf("working-source.pdf", 3)
+        val book = import(original)
+        val store = WorkingPdfStore(app)
+        val marks = ReadingMarks(app)
+        val rows = AnnotationStore(app)
+        val box = android.graphics.RectF(.1f,.2f,.3f,.4f)
+        marks.setBookmark(book.id, 3, true)
+        marks.setBookmark(book.id, 2, true)
+        marks.setNote(book.id, 3, "整页便签")
+        HighlightStore(app).add(book.id, 3, listOf(box,box))
+        val legacy = store.legacyMarks(book)
+        assertEquals(legacy, WorkingPdfStore(app).legacyMarks(book))
+        assertEquals(2, legacy.map { it.id }.distinct().size)
+        assertTrue(legacy.single { it.body == "整页便签" }.rects.isEmpty())
+        assertEquals(listOf(box,box), legacy.single { it.body == null }.rects)
+        library.progress(book.id, 3)
+        rows.add(book.id, 2, 0, 1, "x", listOf(box))
+        val edits = AnnotationEditSession()
+        val added = edits.add(3, 0, 1, "y", listOf(box))
+        val initial = store.current(book)
+        assertEquals(WorkingPdf(library.file(book.id), 0, 3), initial)
+        val stage = store.stage(book)
+        val unrelatedStage = store.stage(book)
+        assertNotEquals(stage, unrelatedStage)
+        val output = pdf("four-pages.pdf", 4)
+        output.copyTo(stage, overwrite=true)
+        val first = store.publish(book, 0, stage, 4, edits.diff(), listOf(3,null,1,3))
+        assertEquals(1L, first.revision)
+        assertFalse(stage.exists())
+        assertArrayEquals(output.readBytes(), first.file.readBytes())
+        assertEquals(listOf(1,4), marks.bookmarks(book.id))
+        assertEquals(added.id, rows.page(book.id,1).single().id)
+        assertTrue(rows.page(book.id,2).isEmpty())
+        assertTrue(store.legacyMarks(book).isEmpty())
+        assertTrue(marks.notes(book.id).isEmpty())
+        assertTrue(HighlightStore(app).page(book.id,3).isEmpty())
+        val reopened = Library(app).reopen(book.id)
+        assertEquals(1,reopened.page)
+        assertEquals(4,reopened.pages)
+        assertEquals(4, import(original).pages)
+        assertEquals(first, WorkingPdfStore(app).current(book))
+        val single = pdf("one-page.pdf", 1)
+        single.copyTo(unrelatedStage, overwrite=true)
+        val second = store.publish(book, 1, unrelatedStage, 1, emptyList(), listOf(null))
+        assertTrue(rows.page(book.id,1).isEmpty())
+        assertTrue(marks.bookmarks(book.id).isEmpty())
+        assertNotEquals(first.file, second.file)
+        assertEquals(2L, second.revision)
+        assertArrayEquals(output.readBytes(), first.file.readBytes())
+        assertArrayEquals(original.readBytes(), initial.file.readBytes())
+        assertEquals(1,library.reopen(book.id).pages)
+        val abandoned = store.stage(book)
+        library.remove(book.id)
+        assertFalse(first.file.exists()); assertFalse(second.file.exists()); assertFalse(abandoned.exists())
+        assertTrue(original.isFile)
+    }
+
+    @Test fun staleOrInvalidPublishAndDatabaseFailureRetainLastSavedRevision() = runBlocking {
+        val source = pdf("baseline.pdf", 2)
+        val book = import(source)
+        val store = WorkingPdfStore(app)
+        val marks = ReadingMarks(app)
+        val annotation = AnnotationStore(app)
+        val db = LibraryCatalog.get(app).writableDatabase
+        fun staged(file: File = source) = store.stage(book).also { file.copyTo(it, overwrite=true) }
+        val first = store.publish(book,0,staged(),2,emptyList(),listOf(1,2))
+        library.progress(book.id,2); marks.setBookmark(book.id,2,true)
+        val session = AnnotationEditSession()
+        session.add(1,0,1,"x",listOf(android.graphics.RectF(.1f,.2f,.3f,.4f)))
+        val stale = staged()
+        assertThrows(IllegalStateException::class.java) { runBlocking { store.publish(book,0,stale,2,emptyList(),listOf(1,2)) } }
+        assertFalse(stale.exists())
+        val invalidCount = staged()
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { store.publish(book,1,invalidCount,1,emptyList(),listOf(1)) } }
+        val broken = staged().also { it.writeText("%PDF-1.7\n/Count 2\n") }
+        assertThrows(IOException::class.java) { runBlocking { store.publish(book,1,broken,2,emptyList(),listOf(1,2)) } }
+        // A well-formed page tree and a valid first page hide an unreadable second content stream.
+        val contentError = store.stage(book)
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(source).use { doc ->
+            doc.getPage(1).contentStreams.next().cosObject.setItem(com.tom_roush.pdfbox.cos.COSName.FILTER,
+                com.tom_roush.pdfbox.cos.COSName.getPDFName("UnknownFilter"))
+            doc.save(contentError)
+        }
+        assertThrows(IOException::class.java) { runBlocking { store.publish(book,1,contentError,2,emptyList(),listOf(1,2)) } }
+        db.execSQL("CREATE TRIGGER fail_working BEFORE UPDATE OF revision ON books BEGIN SELECT RAISE(ABORT,'test'); END")
+        try {
+            assertThrows(android.database.sqlite.SQLiteException::class.java) { runBlocking {
+                store.publish(book,1,staged(),2,session.diff(),listOf(2,1))
+            } }
+        } finally { db.execSQL("DROP TRIGGER fail_working") }
+        assertEquals(first,store.current(book)); assertEquals(2,library.list().single().page)
+        assertEquals(listOf(2),marks.bookmarks(book.id)); assertTrue(annotation.page(book.id,2).isEmpty())
+        assertEquals(setOf(first.file.name),first.file.parentFile!!.list()!!.toSet())
+        assertArrayEquals(source.readBytes(),first.file.readBytes())
+        val retried = store.publish(book,1,staged(),2,session.diff(),listOf(2,1))
+        assertEquals(2L,retried.revision)
+        assertEquals(listOf(1),marks.bookmarks(book.id)); assertEquals(1,library.list().single().page)
+        assertEquals("x",annotation.page(book.id,2).single().quote)
+    }
+
+    @Test fun sourceReverificationHandlesAbsentAndChangedMetadata() = runBlocking {
+        val source = pdf("metadata.pdf",1)
+        val id = Uri.fromFile(source).toString()
+        val db = LibraryCatalog.get(app).writableDatabase
+        for ((modified,size,expected) in listOf(Triple(source.lastModified(),source.length(),true),
+            Triple(null,source.length(),false), Triple(source.lastModified(),null,false), Triple(null,null,false),
+            Triple(source.lastModified()+1,source.length(),false), Triple(source.lastModified(),source.length()+1,false))) {
+            val book = import(source)
+            invalidateUnverifiedSource(db,id,modified,size)
+            assertEquals(expected,library.list().single { it.id == book.id }.sources.isNotEmpty())
+        }
+        import(source)
+        db.execSQL("UPDATE book_sources SET modified=NULL WHERE id=?",arrayOf(id))
+        invalidateUnverifiedSource(db,id,source.lastModified(),source.length())
+        assertTrue(library.list().single().sources.isEmpty())
     }
 
     @Test fun identityOrderingProgressAndRemoval() = runBlocking {

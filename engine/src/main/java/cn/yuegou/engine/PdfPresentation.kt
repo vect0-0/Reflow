@@ -23,14 +23,14 @@ data class ReaderViewport(val page: Int, val x: Float, val y: Float, val zoom: D
 }
 data class PagePoint(val page: Int, val x: Float, val y: Float)
 
-data class PdfMark(val page: Int, val bounds: PdfRegion, val argb: Int = 0x66FFE345) {
+data class PdfMark(val page: Int, val bounds: PdfRegion, val argb: Int = 0x66FFE345, val underline: Boolean = false) {
     init { require(page >= 1) }
 }
 
 internal fun fittedWidth(width: Int, height: Int, ratio: Double): Double =
     kotlin.math.floor(min(width.toDouble(), height / ratio)).coerceAtLeast(1.0)
 
-/** 双区静态等分单阅读器的三个预算（底图、已发布瓦片、组装中瓦片），不随视图数量翻倍。 */
+/** 原页底图、已发布瓦片和组装中瓦片的内存预算。 */
 class PdfRenderBudget private constructor(internal val previews: Int, internal val group: Int) {
     companion object {
         private const val MIB = 1024 * 1024
@@ -38,10 +38,6 @@ class PdfRenderBudget private constructor(internal val previews: Int, internal v
             val heapShare = (Runtime.getRuntime().maxMemory() / 16).coerceAtLeast(2L * MIB)
             return PdfRenderBudget(min(8L * MIB, heapShare).toInt(), min(16L * MIB, heapShare).toInt())
         }
-        fun spread(): Pair<PdfRenderBudget, PdfRenderBudget> {
-            val full = single()
-            val half = PdfRenderBudget(full.previews / 2, full.group / 2)
-            return half to half
-        }
+
     }
 }

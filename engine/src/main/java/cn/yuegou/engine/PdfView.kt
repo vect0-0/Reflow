@@ -81,6 +81,9 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private var report: ((Int) -> Unit)? = null
     private var originalRatios: DoubleArray? = null
     private var crop = PdfRegion.FULL
+    private var ink = emptyMap<Int, List<NativeMark>>()
+    private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE }
+    fun setInk(strokes: List<NativeMark>) { ink = strokes.groupBy { it.page }; invalidate() }
     private var marks = emptyMap<Int, List<PdfMark>>()
     private var wholePage = false
     /** 返回实际页码与未裁边原页归一化坐标；页间距不回调。 */
@@ -503,7 +506,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val i = page.page - 1; val h = m.height(i,paperWidth)
         val u = crop.originalX(((x + sx + dragOffsetX) / paperWidth).toFloat())
         val v = crop.originalY(((y + sy + dragOffsetY - m.top(i,paperWidth)) / h).toFloat())
-        val next = page.dragSelection(fixed,u,v,(h/paperWidth*crop.width/crop.height).toFloat()) ?: return
+        val next = page.dragSelection(fixed,u,v,(h/paperWidth*crop.width/crop.height).toFloat(),crop) ?: return
         if (selection?.start != next.start || selection?.end != next.end) {
             selection = next; invalidate(); onSelectionChanged?.invoke(next)
         }
@@ -624,8 +627,29 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 for (mark in overlays) {
                     val b = mark.bounds
                     markPaint.color = mark.argb
-                    canvas.drawRect((crop.localX(b.left)*w-x).toFloat(), (p.top+crop.localY(b.top)*p.height).toFloat(),
-                        (crop.localX(b.right)*w-x).toFloat(), (p.top+crop.localY(b.bottom)*p.height).toFloat(), markPaint)
+                    val top = (p.top + crop.localY(b.top) * p.height).toFloat()
+                    val bottomEdge = (p.top + crop.localY(b.bottom) * p.height).toFloat()
+                    val strokeTop = if (mark.underline) bottomEdge - ((bottomEdge-top)*.075f).coerceAtLeast(density) else top
+                    canvas.drawRect((crop.localX(b.left)*w-x).toFloat(), strokeTop,
+                        (crop.localX(b.right)*w-x).toFloat(), bottomEdge, markPaint)
+                }
+                canvas.restoreToCount(save)
+            }
+            ink[p.index + 1]?.let { strokes ->
+                val save = canvas.save()
+                canvas.clipRect((-x).toFloat(),p.top.toFloat(),(w-x).toFloat(),bottom.toFloat())
+                pen.strokeWidth = (w * .003 / crop.width).toFloat().coerceAtLeast(1f)
+                fun sx(u: Float) = (crop.localX(u) * w - x).toFloat()
+                fun sy(v: Float) = (p.top + crop.localY(v) * p.height).toFloat()
+                for(mark in strokes) {
+                    pen.color = mark.color
+                    for(line in mark.lines) {
+                        var prev = line.firstOrNull() ?: continue
+                        canvas.drawPoint(sx(prev.first),sy(prev.second),pen)
+                        for(i in 1 until line.size) {
+                            val next=line[i]; canvas.drawLine(sx(prev.first),sy(prev.second),sx(next.first),sy(next.second),pen); prev=next
+                        }
+                    }
                 }
                 canvas.restoreToCount(save)
             }

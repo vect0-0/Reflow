@@ -81,7 +81,7 @@ class HighlightInteractionTest {
     private inner class Fixture : java.io.Closeable {
         private val unique = UUID.randomUUID().toString()
         val name = "selection-ui-$unique.pdf"
-        private val source = File(File(app.filesDir,"library").apply { mkdirs() },name)
+        private val source = File(File(app.cacheDir,"finished-outputs").apply { mkdirs() },name)
         init {
             // Unique bytes isolate content-addressed imports without clearing anyone's shelf.
             source.outputStream().use { out ->
@@ -115,7 +115,9 @@ class HighlightInteractionTest {
 
     private fun stageColor(reader: ActivityScenario<MainActivity>, r: ContentRect, color: String) {
         touch(reader,r,true)
-        description("选择高亮颜色").click()
+        click("高亮")
+        touch(reader,r)
+        description("更改标记颜色").click()
         description("$color，").click()
         assertTrue(device.wait(Until.gone(By.descStartsWith("$color，")), timeout))
     }
@@ -124,8 +126,8 @@ class HighlightInteractionTest {
     private val blank = ContentRect(.50f,.10f,.50f,.10f)
     private fun chrome(reader: ActivityScenario<MainActivity>) {
         device.waitForIdle()
-        if (!device.hasObject(By.text("导航"))) touch(reader,blank)
-        shown("导航")
+        if (!device.hasObject(By.text("适合宽度"))) touch(reader,blank)
+        shown("适合宽度")
     }
 
     @Test fun explicitlySaveThenReselectOnlyAAndVerifyBAfterReopen() = Fixture().use { f ->
@@ -148,6 +150,8 @@ class HighlightInteractionTest {
             touch(reader,a,true); click("取消高亮")
             assertEquals(recolored, db(f.id))
             device.pressBack(); click("继续阅读")
+            assertTrue("Leave prompt did not close", device.wait(Until.gone(By.text("保存并离开")), timeout))
+            device.waitForIdle()
             assertEquals(recolored, db(f.id))
             device.pressBack(); click("保存并离开")
             rows(f.id,"Save on exit must remove A and preserve B") { it == listOf(other) }
@@ -156,7 +160,7 @@ class HighlightInteractionTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use { reopened ->
             click("继续阅读 ›")
-            touch(reopened,a); shown("导航")
+            touch(reopened,a); shown("适合宽度")
             touch(reopened,b); description("更改标记颜色").click(); description("天蓝，当前颜色")
             assertEquals(listOf(untouched),db(f.id))
         }
@@ -180,12 +184,29 @@ class HighlightInteractionTest {
         } }
     }
 
+    @Test fun bubbleReplySurvivesRemovingOnlyTheHighlight() = Fixture().use { f ->
+        val pref=app.getSharedPreferences("reader_ink",Context.MODE_PRIVATE)
+        val original=pref.getString("author",null)
+        try { f.launch().use { reader ->
+            val r=f.rects.first();touch(reader,r,true);click("高亮");touch(reader,r,true);click("写批注")
+            val fields=By.clazz("android.widget.EditText")
+            await("Need author and comment inputs") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Lin";it.last().text="Please review" }
+            click("完成"); description("查看Lin的批注").click();shown("Please review")
+            click("写回复")
+            await("Need reply input") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Chen"; it.last().text="Confirmed" }
+            click("回复");shown("Confirmed");click("关闭")
+            touch(reader,r,true);click("取消高亮");chrome(reader);click("保存")
+            rows(f.id,"Discussion/reply were lost or highlight survived") { all -> all.size==2 && all.any { it.kind=="discussion" && it.author=="Lin" } && all.any { it.kind=="reply" && it.author=="Chen" && it.body=="Confirmed" } }
+            click("返回书架");click("继续阅读 ›");description("查看Lin的批注，1条回复").click(); shown("Please review");shown("Confirmed");shown("Chen")
+        } } finally {pref.edit().putString("author",original).commit()}
+    }
+
     @Test fun backWithUnfinishedNotePreservesTextUntilDecision() = Fixture().use { f ->
         f.launch().use { reader ->
-            touch(reader,f.rects.first(),true); click("添加批注")
+            touch(reader,f.rects.first(),true); click("写批注")
             val note = "unfinished note"
             val field = By.clazz("android.widget.EditText")
-            val editor = requireNotNull(device.wait(Until.findObject(field),timeout))
+            val editor = await("New-comment editor was not ready") { device.findObjects(field).lastOrNull() }
             editor.text = note
             // The IME may consume the first Back; only send another if the editor still exists.
             fun backFromEditor() {
@@ -193,13 +214,16 @@ class HighlightInteractionTest {
                 if (!device.hasObject(By.text("继续阅读")) && device.hasObject(field)) device.pressBack()
             }
             backFromEditor(); click("继续阅读")
-            assertEquals(note,requireNotNull(device.wait(Until.findObject(field),timeout)).text)
+            assertTrue("Leave prompt did not close", device.wait(Until.gone(By.text("继续阅读")), timeout))
+            val restored = requireNotNull(device.wait(Until.findObject(By.clazz("android.widget.EditText").text(note)), timeout)) { "Draft text was not restored" }
+            assertEquals(note,restored.text)
             assertTrue(db(f.id).isEmpty())
             backFromEditor(); click("保存并离开")
             val saved = rows(f.id,"Save on exit lost unfinished note") { it.size == 1 && it.single().body == note }.single()
-            click("继续阅读 ›"); touch(reader,f.rects.first()); click("编辑批注")
-            requireNotNull(device.wait(Until.findObject(field),timeout)).text = "discard this revision"
-            backFromEditor(); click("放弃修改"); shown("继续阅读 ›")
+            click("继续阅读 ›"); description("查看未署名的批注").click(); click("编辑")
+            shown("编辑批注")
+            requireNotNull(device.wait(Until.findObject(By.clazz("android.widget.EditText").text(note)), timeout)).text = "discard this revision"
+            click("取消"); click("放弃输入"); shown(note); click("关闭"); chrome(reader); click("返回书架"); shown("继续阅读 ›")
             assertEquals(listOf(saved),db(f.id))
         }
     }

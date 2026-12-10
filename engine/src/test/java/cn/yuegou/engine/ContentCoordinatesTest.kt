@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContentCoordinatesTest {
+    @Test fun singleNativeQuadSpansPhraseEvenWithWhitespaceAtCenter() {
+        val p = ContentPage(1,"A B A B",listOf(
+            Glyph(0,1,ContentRect(.1f,.1f,.2f,.2f)), Glyph(2,3,ContentRect(.4f,.1f,.5f,.2f)),
+            Glyph(4,5,ContentRect(.1f,.4f,.2f,.5f)), Glyph(6,7,ContentRect(.4f,.4f,.5f,.5f))),emptyList())
+        val anchor = p.selectionUnder(listOf(ContentRect(.1f,.4f,.5f,.5f)))!!
+        assertEquals(4,anchor.start); assertEquals("A B",anchor.text)
+    }
+
     @Test fun rotationAndClipping() {
         fun rect(r:Int) = displayRect(10f,20f,40f,80f,100f,100f,r)!!
         fun near(actual:ContentRect,l:Float,t:Float,r:Float,b:Float) { assertArrayEquals(floatArrayOf(l,t,r,b),floatArrayOf(actual.left,actual.top,actual.right,actual.bottom),.0001f) }
@@ -41,6 +49,40 @@ class ContentCoordinatesTest {
         assertEquals("𠀀中",p.dragSelection(b,.05f,.14f,1f)?.text)
         assertEquals("中",p.dragSelection(b,.22f,.12f,1f)?.text)
     }
+    @Test fun inverseCropGeometryUsesDefaultUserSpaceAtEveryRotation() {
+        val display = .2f to .3f
+        val expected = mapOf(0 to (20f to 86f), 90 to (40f to 46f),
+            180 to (140f to 54f), 270 to (120f to 94f))
+        for ((angle, userPoint) in expected) {
+            val geometry = CropGeometry(-20f,30f,200f,80f,angle)
+            val (x,y) = geometry.user(display.first, display.second)
+            assertEquals(userPoint.first,x,.0001f); assertEquals(userPoint.second,y,.0001f)
+            val (u,v) = geometry.display(x,y)
+            assertEquals(display.first,u,.0001f); assertEquals(display.second,v,.0001f)
+        }
+    }
+
+    @Test fun draggedCropEdgeCannotCopyHiddenAdjacentGlyphOrBridgeAcrossIt() {
+        val inside = Glyph(0,1,ContentRect(.10f,.1f,.20f,.2f))
+        val hidden = Glyph(1,2,ContentRect(.25f,.1f,.35f,.2f))
+        val nextLine = Glyph(3,4,ContentRect(.10f,.4f,.20f,.5f))
+        val page = ContentPage(1,"甲乙\n丙", listOf(inside,hidden,nextLine), emptyList())
+        val crop = PdfRegion(.05f,0f,.25f,1f)
+        for ((x,y) in listOf(.25f to .15f, 1.1f to .15f, .15f to .45f)) {
+            val selection = page.dragSelection(inside,x,y,1f,crop)!!
+            assertEquals("甲",selection.text); assertEquals(listOf(inside.rect),selection.rects)
+        }
+        assertEquals("丙",page.dragSelection(nextLine,.15f,.15f,1f,crop)?.text)
+    }
+
+    @Test fun supplementaryOnlyCjkSearchKeepsUtf16OffsetsAndOriginalLineBreaks() {
+        val first = ContentRect(.1f,.1f,.2f,.2f); val last = ContentRect(.1f,.3f,.2f,.4f)
+        val page = ContentPage(3,"X𠀀 \n𠀁Y", listOf(Glyph(1,3,first),Glyph(5,7,last)),emptyList())
+        val selection = page.search("𠀀𠀁").single()
+        assertEquals(1,selection.start); assertEquals(7,selection.end)
+        assertEquals("𠀀 \n𠀁",selection.text); assertEquals(listOf(first,last),selection.rects)
+    }
+
     @Test fun multilineSearchAndReverseDragUseSameOriginalOffsets() {
         val first=ContentRect(.1f,.1f,.2f,.2f);val last=ContentRect(.1f,.3f,.2f,.4f)
         val p=ContentPage(3,"中\n文",listOf(Glyph(0,1,first),Glyph(2,3,last)),emptyList())

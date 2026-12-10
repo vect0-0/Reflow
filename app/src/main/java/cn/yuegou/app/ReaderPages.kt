@@ -21,13 +21,12 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 
 @Composable
-internal fun ReaderPages(book: Book, library: Library, page: Int, bookmarks: List<Int>, password: CharArray?, session: PdfContentSession, close: () -> Unit, jump: (Int) -> Unit, toggle: () -> Unit, web: (String) -> Unit) {
-    val ctx = LocalContext.current
-    val libraryNotes = remember(ctx) { cn.yuegou.storage.ReadingMarks(ctx) }
+internal fun ReaderPages(book: Book, file: java.io.File, library: Library, page: Int, bookmarks: List<Int>, password: CharArray?, session: PdfContentSession, askPage: () -> Unit, close: () -> Unit, jump: (Int) -> Unit, toggle: () -> Unit, web: (String) -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     Column(Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("文档导航", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = askPage) { Text("跳页") }
             TextButton(onClick = close) { Text("收起") }
         }
         TabRow(tab) { listOf("页览", "目录", "书签").forEachIndexed { i, name -> Tab(tab == i, { tab = i }, text = { Text(name) }) } }
@@ -35,7 +34,7 @@ internal fun ReaderPages(book: Book, library: Library, page: Int, bookmarks: Lis
             0 -> {
                 val state = rememberLazyListState(initialFirstVisibleItemIndex = (page - 1).coerceAtLeast(0))
                 LaunchedEffect(page) { state.scrollToItem((page - 1).coerceAtLeast(0)) }
-                val loader = remember(book.id) { PdfThumbnailLoader(library.file(book.id), book.pages, openFd = { file -> if (book.encrypted) library.openReader(file,password) else ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY) }) }
+                val loader = remember(file) { PdfThumbnailLoader(file, book.pages, openFd = { file -> if (book.encrypted) library.openReader(file,password) else ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY) }) }
                 val thumbnails = remember(loader) { mutableStateMapOf<Int, Bitmap?>() }
                 DisposableEffect(loader) { onDispose { loader.close() } }
                 LaunchedEffect(loader) {
@@ -62,7 +61,7 @@ internal fun ReaderPages(book: Book, library: Library, page: Int, bookmarks: Lis
                 var outline by remember { mutableStateOf(emptyList<ContentOutline>()) }
                 var status by remember { mutableStateOf("读取目录中…") }
                 var labels by remember { mutableStateOf(emptyList<String>()) }
-                LaunchedEffect(book.id) { try {
+                LaunchedEffect(session) { try {
                     outline = session.outline()
                     labels = session.labels().takeIf { values -> values.withIndex().any { (i,label) -> label != (i+1).toString() } }.orEmpty()
                     status = if (outline.isEmpty()) "无内嵌目录" else ""
@@ -76,13 +75,8 @@ internal fun ReaderPages(book: Book, library: Library, page: Int, bookmarks: Lis
             2 -> {
                 TextButton(onClick = toggle) { Text(if (page in bookmarks) "取消当前页书签" else "添加当前页书签") }
                 if (bookmarks.isEmpty()) Text("尚无书签", Modifier.padding(12.dp))
-                val notes = produceState(emptyList<cn.yuegou.storage.PageNote>(),book.id) {
-                    try { value = libraryNotes.notes(book.id) } catch(e: CancellationException){throw e} catch(_:Exception){ /* Optional legacy records do not block bookmarks. */ }
-                }.value
                 LazyColumn {
                     items(bookmarks) { p -> TextButton(onClick = { jump(p) }) { Text("第 $p 页") } }
-                    if(notes.isNotEmpty()) item { Text("历史页级记录（无原文位置）",Modifier.padding(8.dp),style=MaterialTheme.typography.labelMedium) }
-                    items(notes) { note -> TextButton(onClick={jump(note.page)}) { Text("第 ${note.page} 页 · ${note.text}") } }
                 }
             }
         }

@@ -4,7 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-internal class LibraryCatalog private constructor(context: Context) : SQLiteOpenHelper(context, NAME, null, 6) {
+internal class LibraryCatalog private constructor(private val context: Context) : SQLiteOpenHelper(context, NAME, null, 8) {
     override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -13,15 +13,44 @@ internal class LibraryCatalog private constructor(context: Context) : SQLiteOpen
         addHighlights(db)
         addLinkedReading(db)
         addAnnotationColor(db)
+        addWorkingState(db)
+        addDiscussions(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1 until newVersion && newVersion in 5..6) { "不支持的书架版本" }
+        check(oldVersion in 1 until newVersion && newVersion in 5..8) { "不支持的书架版本" }
         if (oldVersion == 1) addDiscoveryAndMarks(db)
         if (oldVersion < 3) addHighlights(db)
         if (oldVersion < 4) db.execSQL("ALTER TABLE books ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0")
         if (oldVersion < 5) addLinkedReading(db)
-        if (newVersion >= 6) addAnnotationColor(db)
+        if (oldVersion < 6 && newVersion >= 6) addAnnotationColor(db)
+        if (oldVersion < 7 && newVersion >= 7) {
+            addWorkingState(db)
+            val legacy = context.getSharedPreferences("library_positions", Context.MODE_PRIVATE)
+            for ((id, page) in legacy.all) {
+                if (page is Int) db.execSQL("UPDATE books SET position=MAX(1,MIN(pages,?)) WHERE id=?", arrayOf(page,id))
+            }
+        }
+        if (oldVersion < 8 && newVersion >= 8) addDiscussions(db)
+    }
+
+    private fun addDiscussions(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE annotations ADD COLUMN kind TEXT NOT NULL DEFAULT 'highlight'")
+        db.execSQL("ALTER TABLE annotations ADD COLUMN author TEXT")
+        db.execSQL("ALTER TABLE annotations ADD COLUMN parent_id TEXT")
+        // This prefix is the on-disk contract shared with engine.legacyDiscussionId.
+        db.execSQL("""INSERT INTO annotations(book_id,id,page,start,end,quote,boxes,body,created,updated,color,kind)
+            SELECT book_id,'legacy-discussion:' || id,page,start,end,quote,boxes,body,created,updated,color,'discussion'
+            FROM annotations WHERE body IS NOT NULL AND kind='highlight'""")
+        db.execSQL("UPDATE annotations SET body=NULL, color=COALESCE(color,?) WHERE kind='highlight' AND body IS NOT NULL",
+            arrayOf(0x777F90EC)) // Original fallback for a v7 highlight with a comment.
+        db.execSQL("CREATE INDEX annotations_parent ON annotations(book_id,parent_id)")
+    }
+
+    private fun addWorkingState(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE books ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE books ADD COLUMN working_asset TEXT")
+        db.execSQL("ALTER TABLE books ADD COLUMN position INTEGER NOT NULL DEFAULT 1")
     }
 
     private fun addAnnotationColor(db: SQLiteDatabase) = db.execSQL("ALTER TABLE annotations ADD COLUMN color INTEGER")

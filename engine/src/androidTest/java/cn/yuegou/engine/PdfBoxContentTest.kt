@@ -71,6 +71,18 @@ class PdfBoxContentTest {
                 touch(0,x,y);touch(2,x+q.x-p.x,y+q.y-p.y);touch(1,x+q.x-p.x,y+q.y-p.y)
                 assertEquals("中文",text);assertEquals(0,taps);assertEquals(0,motions)
                 v.setSelection(null,null);assertNull(v.selectionBounds())
+                // Exercise the real handle path with one glyph just beyond the reading crop.
+                val visible = ContentRect(.44f,.18f,.47f,.21f)
+                val hidden = ContentRect(.501f,.18f,.53f,.21f)
+                val adjacent = ContentPage(1,"甲乙",listOf(Glyph(0,1,visible),Glyph(1,2,hidden)),emptyList())
+                v.setCrop(PdfRegion(0f,0f,.5f,1f))
+                val selected = adjacent.select(0,1)!!
+                v.setSelection(adjacent,selected); text = selected.text
+                val knob = v.pageToScreen(1,visible.right,visible.bottom)!!
+                val knobX = (knob.x+8*dp).coerceIn(0f,v.width.toFloat())
+                val knobY = (knob.y+9*dp).coerceIn(0f,v.height.toFloat())
+                touch(0,knobX,knobY); touch(2,v.width+32*dp,knobY); touch(1,v.width+32*dp,knobY)
+                assertEquals("甲",text); assertEquals(0,motions); assertEquals(0,taps)
             }
         } finally { inst.runOnMainSync { view?.dispose() }; session.close(); file.delete() }
         try { kotlinx.coroutines.runBlocking { session.page(1) }; fail("closed session returned a page") }

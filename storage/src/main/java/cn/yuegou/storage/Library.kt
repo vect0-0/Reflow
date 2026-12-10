@@ -28,8 +28,6 @@ class Library(context: Context) {
     private val resolver = app.contentResolver
     private val directory = File(app.filesDir, "library")
     private val db = LibraryCatalog.get(app)
-    // apply() 异步落盘，滚动时不需要打开 PDF 或写入书架数据库。
-    private val positions = app.getSharedPreferences("library_positions", Context.MODE_PRIVATE)
 
     fun file(id: String): File {
         require(idPattern.matches(id)) { "无效的文档编号" }
@@ -45,10 +43,10 @@ class Library(context: Context) {
         sql.query("book_sources", arrayOf("book_id","id","name","modified"), id?.let { "book_id=?" },args,null,null,"id").use { c ->
             while (c.moveToNext()) sources.getOrPut(c.getString(0)) { mutableListOf() }.add(BookSource(c.getString(1),c.getString(2),if(c.isNull(3)) null else c.getLong(3)))
         }
-        return sql.query("books", arrayOf("id","name","pages","encrypted","opened","opened_at"),id?.let { "id=?" },args,null,null,"opened DESC,id").use { c -> buildList {
+        return sql.query("books", arrayOf("id","name","pages","encrypted","opened","opened_at","position"),id?.let { "id=?" },args,null,null,"opened DESC,id").use { c -> buildList {
             while(c.moveToNext()) {
                 val key = c.getString(0); val pages = c.getInt(2); val links = sources[key].orEmpty()
-                add(Book(key,c.getString(1),positions.getInt(key,1).coerceIn(1,pages),pages,c.getInt(3)!=0,c.getLong(4),
+                add(Book(key,c.getString(1),c.getInt(6).coerceIn(1,pages),pages,c.getInt(3)!=0,c.getLong(4),
                     if(c.isNull(5)) null else c.getLong(5),links.mapNotNull { it.modifiedAt }.maxOrNull(),links))
             }
         } }
@@ -102,7 +100,7 @@ class Library(context: Context) {
                 try {
                     val sql = db.writableDatabase
                     sql.transaction {
-                        save(hash, old?.name ?: name, count, encrypted)
+                        save(hash, old?.name ?: name, old?.pages ?: count, encrypted)
                         sql.execSQL("INSERT OR REPLACE INTO book_sources(id,book_id,name,modified,size) VALUES(?,?,?,?,?)",arrayOf<Any?>(sourceId,hash,name,modified,target.length()))
                         // A favorite made before fingerprinting now follows the content, not the URI.
                         sql.execSQL("INSERT OR IGNORE INTO item_flags(id,hidden,favorite) SELECT ?,0,0 FROM item_flags WHERE id=? AND favorite=1",arrayOf(hash,sourceId))
@@ -112,9 +110,6 @@ class Library(context: Context) {
                 } catch (e: Exception) {
                     if (old == null) target.delete()
                     throw e
-                }
-                synchronized(progressLock) {
-                    if (!positions.contains(hash)) positions.edit().putInt(hash, 1).apply()
                 }
                 return books(hash).single()
             }
@@ -129,28 +124,27 @@ class Library(context: Context) {
 
     fun reopen(id: String, password: CharArray? = null): Book = synchronized(catalogLock) {
         val book = books(id).firstOrNull() ?: throw IOException("书架中找不到此文档")
-        val target = file(id)
+        val target = WorkingPdfStore(app).current(book).file
         if (!target.isFile) throw IOException("本地副本不存在，请重新导入")
         val (count, encrypted) = validate(target, password)
         save(id, book.name, count, encrypted)
         books(id).single()
     }
 
-    fun progress(id: String, page: Int) = synchronized(progressLock) {
-        if (page > 0 && positions.contains(id) && positions.getInt(id, 1) != page) {
-            positions.edit().putInt(id, page).apply()
-        }
+    fun progress(id: String, page: Int) {
+        if (page > 0) db.writableDatabase.execSQL("UPDATE books SET position=MIN(?,pages) WHERE id=? AND position<>MIN(?,pages)", arrayOf(page,id,page))
     }
 
     fun remove(id: String) = synchronized(catalogLock) {
         val target = file(id)
-        if (target.exists() && !target.delete()) throw IOException("无法移除本地副本")
         val sql = db.writableDatabase
         sql.transaction {
             sql.delete("books", "id=?", arrayOf(id))
             sql.delete("item_flags", "id=?", arrayOf(id))
         }
-        synchronized(progressLock) { positions.edit().remove(id).apply() }
+        // A failed database transaction must leave every referenced file readable.
+        java.nio.file.Files.deleteIfExists(target.toPath())
+        WorkingPdfStore(app).removeAssets(id)
     }
 
     private fun save(id: String, name: String, count: Int, encrypted: Boolean) = localWrite {
@@ -225,7 +219,6 @@ class Library(context: Context) {
 
     private companion object {
         val catalogLock = LibraryCatalog.lock
-        val progressLock = Any()
         val idPattern = Regex("[0-9a-f]{64}")
     }
 }

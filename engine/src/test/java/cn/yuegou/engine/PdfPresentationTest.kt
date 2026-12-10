@@ -16,11 +16,10 @@ class PdfPresentationTest {
         assertEquals(66.0, fittedWidth(300, 200, 3.0), 0.0)
         assertEquals(300.0, fittedWidth(300, 200, .5), 0.0)
     }
-    @Test fun budgetsIncludeBothDetailGroupsAndPreviews() {
-        val (a,b) = PdfRenderBudget.spread(); val full = PdfRenderBudget.single()
-        assertTrue(a.previews + b.previews <= full.previews)
-        assertTrue(2L * (a.group + b.group) <= 2L * full.group)
-        assertTrue(a.previews >= 512 * 512 * 4 && b.previews >= 512 * 512 * 4)
+    @Test fun originalPageRenderBudgetStaysBounded() {
+        val budget = PdfRenderBudget.single()
+        assertTrue(budget.previews in (2 shl 20)..(8 shl 20))
+        assertTrue(budget.group in (2 shl 20)..(16 shl 20))
     }
     @Test(expected = IllegalArgumentException::class) fun rejectNonFiniteBounds() { PdfRegion(Float.NaN, 0f, 1f, 1f) }
 }

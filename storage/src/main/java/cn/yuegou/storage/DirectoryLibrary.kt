@@ -116,8 +116,7 @@ class DirectoryLibrary(context: Context) {
                     ensureActive()
                     val child = DocumentsContract.buildDocumentUriUsingTree(uri, entry.documentId)
                     val id = DocumentsContract.buildDocumentUri(requireNotNull(uri.authority), entry.documentId).toString()
-                    // A changed provider timestamp invalidates the last verified identity. Keep the old local book intact.
-                    sql.execSQL("DELETE FROM book_sources WHERE id=? AND (modified<>? OR size<>?)",arrayOf<Any?>(id,entry.modified,entry.size))
+                    invalidateUnverifiedSource(sql, id, entry.modified, entry.size)
                     sql.insertOrThrow("indexed_pdfs", null, ContentValues().apply {
                         put("root", root); put("id", id); put("uri", child.toString())
                         put("name", entry.name); put("folder", folder)
@@ -202,5 +201,14 @@ class DirectoryLibrary(context: Context) {
     private companion object {
         // 每次完整扫描、添加和撤权互斥；目录查询不持有 SQLite 写事务。
         val directoryChanges = Mutex()
+    }
+}
+
+/** Missing metadata cannot prove the URI still names the same bytes. The next import rehashes it. */
+internal fun invalidateUnverifiedSource(db: android.database.sqlite.SQLiteDatabase, id: String, modified: Long?, size: Long?) {
+    if (modified == null || size == null) {
+        db.delete("book_sources", "id=?", arrayOf(id))
+    } else {
+        db.execSQL("DELETE FROM book_sources WHERE id=? AND (modified IS NOT ? OR size IS NOT ?)", arrayOf(id,modified,size))
     }
 }

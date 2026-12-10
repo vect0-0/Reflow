@@ -96,13 +96,13 @@ public class PdfAcceptanceTest {
     private void readerPage(String label) {
         assertTrue("Picker did not leave shelf", device.wait(Until.gone(By.text("打开 PDF")), TIMEOUT));
         device.waitForIdle();
-        for (int i = 0; i < 4 && !device.hasObject(By.text("导航")); i++) {
+        for (int i = 0; i < 4 && !device.hasObject(By.text("适合宽度")); i++) {
             UiObject2 education = device.findObject(By.pkg("com.android.systemui").text(Pattern.compile("Got it|知道了", Pattern.CASE_INSENSITIVE)));
             if (education != null) education.click();
             device.click(device.getDisplayWidth() * 4 / 5, device.getDisplayHeight() / 2);
-            device.wait(Until.hasObject(By.text("导航")), 1400);
+            device.wait(Until.hasObject(By.text("适合宽度")), 1400);
         }
-        assertTrue("Reader toolbar was not shown", device.hasObject(By.text("导航")));
+        assertTrue("Reader toolbar was not shown", device.hasObject(By.text("适合宽度")));
         if (!device.wait(Until.hasObject(By.text(label)), TIMEOUT)) {
             UiObject2 count = device.findObject(By.text(Pattern.compile("[0-9]+ / [0-9]+")));
             fail("Expected reader page " + label + "; observed " + (count == null ? "no counter" : count.getText()));
@@ -126,7 +126,7 @@ public class PdfAcceptanceTest {
     @Test public void externalViewJumpFitResumeAndRemove() {
         openView();
         // 点击阅读器页码打开跳转对话框。
-        text("1 / 15").click();
+        text("1 / 15").click(); text("跳页").click();
         get(By.clazz("android.widget.EditText")).setText("12");
         text("跳转").click();
         readerPage("12 / 15");

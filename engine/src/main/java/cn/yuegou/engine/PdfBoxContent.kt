@@ -15,6 +15,8 @@ import java.io.File
 import java.io.StringWriter
 import kotlin.math.hypot
 
+internal fun PDPage.cropGeometry() = cropBox.let { CropGeometry(it.lowerLeftX, it.lowerLeftY, it.width, it.height, rotation) }
+
 /** Blocking, caller-owned session; use on an IO dispatcher, then close. All public page numbers are one-based. */
 class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeable {
     companion object {
@@ -55,10 +57,10 @@ class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeabl
 
     @Synchronized fun page(number: Int): ContentPage {
         require(number in 1..pageCount)
-        val p = doc.getPage(number-1); val crop = p.cropBox
+        val p = doc.getPage(number-1); val geometry = p.cropGeometry()
         val links = p.annotations.filterIsInstance<PDAnnotationLink>().mapNotNull { link ->
             val r = link.rectangle ?: return@mapNotNull null
-            val box = displayRect(r.lowerLeftX-crop.lowerLeftX,r.lowerLeftY-crop.lowerLeftY,r.upperRightX-crop.lowerLeftX,r.upperRightY-crop.lowerLeftY,crop.width,crop.height,p.rotation) ?: return@mapNotNull null
+            val box = geometry.rect(r.lowerLeftX,r.lowerLeftY,r.upperRightX,r.upperRightY) ?: return@mapNotNull null
             val t = try { target(link.action,link.destination) } catch (_: java.io.IOException) { null }
             t?.let { ContentLink(box,it) }
         }
@@ -67,6 +69,8 @@ class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeabl
     }
     private fun extractText(p: PDPage, number: Int, links: List<ContentLink>): ContentPage {
         val crop = p.cropBox
+        // PDFTextStripper already subtracts the CropBox origin from text matrices.
+        val geom = CropGeometry(0f, 0f, crop.width, crop.height, p.rotation)
         val text = StringBuilder(); val glyphs = mutableListOf<Glyph>()
         object : PDFTextStripper() {
             init { sortByPosition = true; startPage = 0 }
@@ -80,8 +84,21 @@ class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeabl
                     val m = pos.textMatrix; val x = m.translateX; val y = m.translateY
                     val h = pos.height; val scale = hypot(m.shearX,m.scaleY).coerceAtLeast(0.0001f)
                     val dx = m.shearX/scale*h; val dy = m.scaleY/scale*h; val ex = pos.endX; val ey = pos.endY
-                    val box = displayRect(minOf(x,ex)+minOf(0f,dx),minOf(y,ey)+minOf(0f,dy),maxOf(x,ex)+maxOf(0f,dx),maxOf(y,ey)+maxOf(0f,dy),crop.width,crop.height,p.rotation)
-                    if (box != null) glyphs += Glyph(start,text.length,box)
+                    val box = geom.rect(minOf(x,ex)+minOf(0f,dx),minOf(y,ey)+minOf(0f,dy),maxOf(x,ex)+maxOf(0f,dx),maxOf(y,ey)+maxOf(0f,dy))
+                    if (box != null) {
+                        // PDFBox estimates pos.height from cap height or half a font bounding box.
+                        // Ascender and descender in em units give the full editable line at any zoom.
+                        val fd = pos.font.fontDescriptor
+                        val topEm = ((fd?.ascent ?: 0f) / 1000f).takeIf { it in .45f..1.6f } ?: .85f
+                        val bottomEm = ((fd?.descent ?: 0f) / 1000f).takeIf { it in -.65f..-.03f } ?: -.18f
+                        val top = maxOf(h,scale * topEm)
+                        val bottom = scale * bottomEm
+                        val xs = listOf(x,ex).flatMap { base -> listOf(base+m.shearX/scale*bottom,base+m.shearX/scale*top) }
+                        val ys = listOf(y,ey).flatMap { base -> listOf(base+m.scaleY/scale*bottom,base+m.scaleY/scale*top) }
+                        val band = geom.rect(xs.min(),ys.min(),xs.max(),ys.max()) ?: box
+                        val (ax,ay) = geom.display(x,y); val (bx,by) = geom.display(ex,ey)
+                        glyphs += Glyph(start,text.length,box,band,kotlin.math.abs(by-ay)>kotlin.math.abs(bx-ax))
+                    }
                 }
             }
         }.writeText(doc,StringWriter())

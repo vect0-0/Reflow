@@ -70,7 +70,7 @@ def removal_prompt():
         return n.get('content-desc') == '更多操作' and bounds[1] <= (row[1]+row[3])//2 <= bounds[3]
     tap(find(same_row))
     tap(label('从书架移除'))
-    label(f'将移除《{fixture}》在阅构中保存的副本和阅读进度，不会删除来源文件。')
+    label(f'将移除《{fixture}》的本地副本、已保存的修改、阅读进度、书签和批注。这些记录不能从原件恢复；来源 PDF 不会被删除。')
 
 
 removal_prompt()

@@ -9,7 +9,6 @@ import android.os.storage.StorageManager
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import java.io.File
 import java.io.IOException
@@ -31,10 +30,10 @@ internal object PasswordReader {
         } catch (_: InvalidPasswordException) { throw PdfPasswordException(password != null) }
         return doc.use {
             if (!it.isEncrypted) return@use ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY) to false
-            // The encryption dictionary, not just the supplied credential, must permit all operations.
-            val encryption = it.encryption
-            if (encryption?.filter != "Standard" || !AccessPermission(encryption.permissions).isOwnerPermission || !it.currentAccessPermission.isOwnerPermission) {
-                throw PdfPolicyException("此 PDF 的权限受限，不支持在此阅读器中打开")
+            // Standard PDF permissions govern extraction, printing, and editing. An authenticated
+            // reader may display pages. Operation permissions must be checked on the ciphertext.
+            if (it.encryption?.filter != "Standard") {
+                throw PdfPolicyException("不支持此 PDF 的加密方式")
             }
             if (source.length() > LIMIT) throw PdfPolicyException("加密文档超过内存阅读上限（16 MiB）")
             val memory = PageBytes()

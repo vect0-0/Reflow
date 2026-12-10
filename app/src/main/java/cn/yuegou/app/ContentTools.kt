@@ -10,7 +10,7 @@ import cn.yuegou.engine.*
 import kotlinx.coroutines.*
 
 @Composable
-internal fun ColumnScope.SearchTools(session: PdfContentSession,onLocate: (ContentSelection)->Unit) {
+internal fun ColumnScope.SearchTools(session: PdfContentSession,onLocate: (List<ContentSelection>, Int)->Unit) {
     var query by remember(session) { mutableStateOf("") }; var submitted by remember(session) { mutableStateOf("") }
     var hits by remember(session,submitted) { mutableStateOf(emptyList<ContentSelection>()) }
     var status by remember(session,submitted) { mutableStateOf("") }
@@ -30,5 +30,5 @@ internal fun ColumnScope.SearchTools(session: PdfContentSession,onLocate: (Conte
     }
     OutlinedTextField(query,{query=it},label={Text("中文或其他文字")},singleLine=true)
     TextButton(onClick={submitted=query.trim()},enabled=query.isNotBlank()){Text("搜索全文")};Text(status)
-    LazyColumn(Modifier.weight(1f,false)) {items(hits){s->TextButton(onClick={onLocate(s)}){Text("第 ${s.page} 页 · ${s.text}")}}}
+    LazyColumn(Modifier.weight(1f,false)) {items(hits.size){i -> val s=hits[i]; TextButton(onClick={onLocate(hits,i)}){Text("第 ${s.page} 页 · ${s.text}")}}}
 }

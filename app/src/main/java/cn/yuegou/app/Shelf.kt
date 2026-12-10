@@ -114,11 +114,14 @@ internal fun Shelf(
         Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { model.visit(ShelfSection.FOLDERS) }) { Text("文件夹") }
             TextButton(onClick = { model.visit(ShelfSection.STARS) }) { Text("收藏") }
+            var photos by remember { mutableStateOf(false) }
+            TextButton(onClick = { photos=true }) { Text("图片转 PDF") }
+            if(photos) PhotosToPdf { photos=false }
             Button(onClick = pick) { Text("打开 PDF") }
         }
     }
     confirm?.let { b -> AlertDialog(onDismissRequest = { confirm = null }, title = { Text("从书架移除") },
-        text = { Text("将移除《${b.name}》的本地副本、阅读进度、书签、高亮、便签和批注。这些记录不能从原件恢复；来源 PDF 不会被删除。") },
+        text = { Text("将移除《${b.name}》的本地副本、已保存的修改、阅读进度、书签和批注。这些记录不能从原件恢复；来源 PDF 不会被删除。") },
         confirmButton = { TextButton(onClick = { confirm = null; remove(b) }) { Text("移除") } }, dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } }) }
 }
 

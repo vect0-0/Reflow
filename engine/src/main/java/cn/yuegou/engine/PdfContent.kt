@@ -7,15 +7,32 @@ data class ContentRect(val left: Float, val top: Float, val right: Float, val bo
     fun contains(x: Float, y: Float) = x in left..right && y in top..bottom
 }
 
-internal fun displayRect(x1: Float, y1: Float, x2: Float, y2: Float, width: Float, height: Float, rotation: Int): ContentRect? {
-    if (width <= 0 || height <= 0) return null
-    fun point(x: Float, y: Float): Pair<Float, Float> {
-        val u = x / width; val v = y / height
-        return when (Math.floorMod(rotation, 360)) { 90 -> v to u; 180 -> 1-u to v; 270 -> 1-v to 1-u; else -> u to 1-v }
+/** PDF default user space (including the CropBox offset) ↔ rotated top-left display fractions. */
+internal class CropGeometry(val left: Float, val bottom: Float, val width: Float, val height: Float, rotation: Int) {
+    private val angle = Math.floorMod(rotation, 360)
+
+    fun display(x: Float, y: Float): Pair<Float, Float> {
+        val u = (x - left) / width
+        val v = (y - bottom) / height
+        return when (angle) { 90 -> v to u; 180 -> 1-u to v; 270 -> 1-v to 1-u; else -> u to 1-v }
     }
-    val (x,y) = point(x1,y1); val (a,b) = point(x2,y2)
-    return ContentRect(minOf(x,a).coerceIn(0f,1f), minOf(y,b).coerceIn(0f,1f), maxOf(x,a).coerceIn(0f,1f), maxOf(y,b).coerceIn(0f,1f)).takeIf { it.right > it.left && it.bottom > it.top }
+
+    fun user(x: Float, y: Float): Pair<Float, Float> {
+        val (u,v) = when (angle) { 90 -> y to x; 180 -> 1-x to y; 270 -> 1-y to 1-x; else -> x to 1-y }
+        return left + u * width to bottom + v * height
+    }
+
+    fun rect(x1: Float, y1: Float, x2: Float, y2: Float): ContentRect? {
+        if (width <= 0 || height <= 0) return null
+        val (x,y) = display(x1,y1); val (a,b) = display(x2,y2)
+        return ContentRect(minOf(x,a).coerceIn(0f,1f), minOf(y,b).coerceIn(0f,1f), maxOf(x,a).coerceIn(0f,1f), maxOf(y,b).coerceIn(0f,1f)).takeIf { it.right > it.left && it.bottom > it.top }
+    }
 }
+
+internal fun displayRect(x1: Float, y1: Float, x2: Float, y2: Float, width: Float, height: Float, rotation: Int) =
+    CropGeometry(0f, 0f, width, height, rotation).rect(x1, y1, x2, y2)
+
+private fun ContentRect.overlaps(crop: PdfRegion) = right > crop.left && left < crop.right && bottom > crop.top && top < crop.bottom
 
 sealed interface ContentTarget {
     data class Page(val page: Int) : ContentTarget
@@ -27,7 +44,7 @@ internal fun webTarget(raw: String?): ContentTarget.Web? = raw?.let {
 data class ContentLink(val rect: ContentRect, val target: ContentTarget)
 data class ContentOutline(val title: String, val depth: Int, val target: ContentTarget?)
 data class ContentPermissions(val extract: Boolean, val annotate: Boolean)
-data class ContentSelection(val page: Int, val start: Int, val end: Int, val text: String, val rects: List<ContentRect>)
+data class ContentSelection(val page: Int, val start: Int, val end: Int, val text: String, val rects: List<ContentRect>, val bands: List<ContentRect> = rects)
 data class BookSearchResult(val hits: List<ContentSelection>, val hasText: Boolean, val failedPages: Int)
 
 internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () -> Unit,
@@ -52,14 +69,23 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
     return BookSearchResult(hits, hasText, failed)
 }
 
-internal data class Glyph(val start: Int, val end: Int, val rect: ContentRect)
+internal data class Glyph(val start: Int, val end: Int, val rect: ContentRect,
+    val band: ContentRect = rect, val vertical: Boolean = false)
 class ContentPage internal constructor(val page: Int, val text: String, internal val glyphs: List<Glyph>, val links: List<ContentLink>) {
     /** UTF-16 offsets, end exclusive. One rectangle per intersecting glyph, never across lines. */
     fun select(start: Int, end: Int): ContentSelection? {
         if (start !in 0 until end || end > text.length) return null
         val a = if (start > 0 && text[start].isLowSurrogate() && text[start-1].isHighSurrogate()) start-1 else start
         val b = if (end < text.length && text[end].isLowSurrogate() && text[end-1].isHighSurrogate()) end+1 else end
-        return ContentSelection(page,a,b,text.substring(a,b),glyphs.filter { it.start < b && it.end > a }.map { it.rect }.distinct())
+        val selected = glyphs.filter { it.start < b && it.end > a }
+        return ContentSelection(page,a,b,text.substring(a,b),selected.map { it.rect }.distinct(),lineBands(selected,text))
+    }
+    fun selectionUnder(quads: List<ContentRect>): ContentSelection? {
+        val covered = glyphs.filter { glyph ->
+            val rect = glyph.rect
+            quads.any { it.contains((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2) }
+        }
+        return if (covered.isEmpty()) null else select(covered.minOf { it.start }, covered.maxOf { it.end })
     }
     fun selectAt(x: Float, y: Float, toX: Float = x, toY: Float = y): ContentSelection? {
         val a = glyphs.firstOrNull { it.rect.contains(x,y) } ?: return null
@@ -76,7 +102,7 @@ class ContentPage internal constructor(val page: Int, val text: String, internal
         var exactSpace = false
         for (glyph in glyphs) {
             val r = glyph.rect
-            if (r.right <= crop.left || r.left >= crop.right || r.bottom <= crop.top || r.top >= crop.bottom) continue
+            if (!r.overlaps(crop)) continue
             val dx = (x - x.coerceIn(r.left, r.right)) * widthPx
             val dy = (y - y.coerceIn(r.top, r.bottom)) * heightPx
             val distance = dx * dx + dy * dy
@@ -95,17 +121,26 @@ class ContentPage internal constructor(val page: Int, val text: String, internal
     }
 
     /** During a handle drag, whitespace snaps to the nearest glyph in screen-pixel distance. */
-    internal fun dragSelection(fixed: Glyph, x: Float, y: Float, aspect: Float): ContentSelection? {
-        val hit = glyphs.minByOrNull {
-            val dx = x - x.coerceIn(it.rect.left, it.rect.right)
-            val dy = (y - y.coerceIn(it.rect.top, it.rect.bottom)) * aspect
+    internal fun dragSelection(fixed: Glyph, x: Float, y: Float, aspect: Float, crop: PdfRegion = PdfRegion.FULL): ContentSelection? {
+        val anchor = glyphs.indexOf(fixed)
+        if (anchor < 0 || !fixed.rect.overlaps(crop)) return null
+        // A selection is one contiguous UTF-16 range. Don't jump across hidden text and copy it.
+        var first = anchor
+        var last = anchor
+        while (first > 0 && glyphs[first - 1].rect.overlaps(crop)) first--
+        while (last + 1 < glyphs.size && glyphs[last + 1].rect.overlaps(crop)) last++
+        val u = x.coerceIn(crop.left, crop.right)
+        val v = y.coerceIn(crop.top, crop.bottom)
+        val hit = glyphs.subList(first, last + 1).minByOrNull {
+            val dx = u - u.coerceIn(it.rect.left, it.rect.right)
+            val dy = (v - v.coerceIn(it.rect.top, it.rect.bottom)) * aspect
             dx * dx + dy * dy
         } ?: return null
         return select(minOf(fixed.start, hit.start), maxOf(fixed.end, hit.end))
     }
     fun search(query: String, limit: Int = 100): List<ContentSelection> = buildList {
         // Ignore layout whitespace for CJK queries, preserving the source offsets for copying.
-        val compact = query.any { Character.UnicodeScript.of(it.code) in cjk }
+        val compact = query.codePoints().anyMatch { Character.UnicodeScript.of(it) in cjk }
         val indices = if (compact) text.indices.filterNot { text[it].isWhitespace() } else null
         val hay = indices?.let { buildString { for (i in it) append(text[i]) } } ?: text
         val needle = if (compact) query.filterNot(Char::isWhitespace) else query.trim()

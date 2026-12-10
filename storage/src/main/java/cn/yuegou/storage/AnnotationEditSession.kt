@@ -25,15 +25,21 @@ class AnnotationEditSession {
         changes.values.forEach { change -> change.after?.takeIf { it.page == page }?.let { add(it.snapshot()) } }
     }.sortedWith(compareBy({ it.createdAt }, { it.id }))
 
-    fun add(page: Int, start: Int, end: Int, quote: String, rects: List<RectF>, body: String? = null, color: Int? = null): TextAnnotation {
+    fun add(page: Int, start: Int, end: Int, quote: String, rects: List<RectF>, body: String? = null, color: Int? = null,
+            author: String? = null, parentId: String? = null): TextAnnotation {
         val now = System.currentTimeMillis()
-        val item = TextAnnotation(UUID.randomUUID().toString(), page, start, end, quote, rects, body, now, now, color)
+        val kind = when { parentId != null -> "reply"; body == null -> "highlight"; else -> "discussion" }
+        require(kind == "highlight" || !body.isNullOrBlank())
+        val item = TextAnnotation(UUID.randomUUID().toString(), page, start, end, quote, rects, body, now, now, color, kind, author, parentId)
         changes[item.id] = AnnotationChange(null, item.snapshot())
         return item
     }
 
     fun setColor(item: TextAnnotation, color: Int?) = edit(item) { it.copy(color = color) }
-    fun setBody(item: TextAnnotation, body: String?) = edit(item) { it.copy(body = body) }
+    fun setBody(item: TextAnnotation, body: String?) = edit(item) {
+        require(it.kind in setOf("discussion", "note", "reply") && !body.isNullOrBlank()) { "高亮与讨论分别保存" }
+        it.copy(body = body)
+    }
     fun remove(item: TextAnnotation) = edit(item) { null }
 
     private fun edit(item: TextAnnotation, transform: (TextAnnotation) -> TextAnnotation?) {
