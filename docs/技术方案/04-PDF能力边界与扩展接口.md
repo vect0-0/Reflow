@@ -19,7 +19,7 @@
 |---|---|---|
 |导入与身份|`Library.importPdf(uri,password)`、`reopen(id,password)`、`openReader(file,password)`|在后台调用。以原始字节 SHA-256 为文档标识；同名不合并、相同字节可复用；不以临时 URI 当作本地副本。密码请求和一般读取失败分开处理。|
 |原页渲染|`PdfView.open(file,page,fdOpener,onPage)`、`jump`、`fit`、`fitPage`、`setCrop`、`setMarks`、`dispose`|UI 页从 1 开始；每次 opener 必须返回新的、可随机访问的只读 FD；所有权移交给渲染端。两个视口使用分割的渲染预算，只由主区上报书架进度。|
-|文字及导航|`PdfBoxContent.open(context,file,password).use { … }`；`labels()`、`outline()`、`page(n)`|阻塞式会话，放 IO 线程并关闭。`ContentPage.search/select/selectAt` 返回 `ContentSelection`，范围是页内 UTF-16 半开区间。页无文字、权限不允许、未命中和解析异常不是同一状态。不要执行未知 PDF 动作。|
+|文字及导航|`PdfBoxContent.open(context,file,password).use { … }`、`labels()`、`outline()`、`page(n)`|在 IO 线程使用并关闭会话。`ContentPage.search` 返回 `List<ContentSelection>`，零命中时列表为空。`select` 和 `selectAt` 返回 `ContentSelection?`，调用方需处理 `null`。选区使用页内 UTF-16 半开区间。分别处理无文字层、权限受限、未命中及解析异常。仅分发已识别的 PDF 动作。|
 |几何|`ContentRect`、`PdfRegion`、`PdfMark`|相对旋转后的原始可见页（CropBox），左上角为原点，坐标归一化至 [0,1]。渲染按裁边映射，不再次旋转或翻转 Y。字形框是近似定位，不承诺逐像素命中。|
 |持久标记|`AnnotationEditSession.page/diff`、`AnnotationStore.commit(bookId,changes)`、旧 `HighlightStore`、`ReadingMarks`|新标记保存稳定 ID、实际页、UTF-16 范围、引文、原页矩形与可选批注；不存设备像素。旧高亮与页级便签不虚构原文范围。原件导出不包含这些本地数据。|
 |阅读器前端|`PdfContentSession`、`PdfView.captureViewport`、`screenToPage`、`setSelection`|解析与渲染生命周期分离；离开文件后关闭会话。选区与搜索预览是临时状态，不得在取消时写入持久标记。|
