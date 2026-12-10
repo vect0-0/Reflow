@@ -29,6 +29,15 @@
 
 **Inkleaf 单款已经覆盖多格式、本地重排和一键看原页；KODEKS 也有原页回退，Mdora 已有转换与双栏预览，Librera 已有离线重排。** 功能清单不足以立项。Inkleaf 的商店文案是其产品主张，不等于中文实测质量：第一轮真机对比应把它列为首要基线。
 
+### 对照任务：核实原表中的 275 元
+
+让读者从“样本 B，275 元”出发，在原表确认 275 是否确属 B 行，再回到发起查阅的段落。记录行列归属是否正确、来回耗时和返回后的落点。以下四种设计依据开发者的公开资料，实际落点和中文样本表现仍待真机对照。
+
+- **Inkleaf** 声明可以一键回到原页。测试时要看打开后能否直接找到对应行，以及返回时能否接着读。[产品说明](https://play.google.com/store/apps/details?id=com.kgroup.documentreader)
+- **OmniText** 根据格式选用不同查看器。在 PDF 中可直接放大原表，Markdown 则有源码与富文本表示。[官方仓库](https://github.com/hikashop-nicolas/omnitext)
+- **KODEKS** 支持原页与手抄本模式切换，横屏可并列相邻两页。行列关系决定金额含义时，可用保留原表的页面核对。[产品说明](https://play.google.com/store/apps/details?id=com.kodeks.reader) · [开发者隐私说明](https://koremir.github.io/kodeks-privacy/)
+- **Mdora** 将 PDF 转换为新 Markdown 文档。并排显示的是源码与预览，两边可能呈现同一个转换错误，金额归属仍须核对原 PDF。[官网](https://mdora.theyourlist.com/)
+
 **补充：直接争夺同一次阅读任务的替代品。**
 
 | Android 产品 | 格式、解析与富文本 | 原文对照与横竖屏 | OCR、离线、收费 |
