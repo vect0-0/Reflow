@@ -68,6 +68,7 @@ internal fun Shelf(
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!home) TextButton(onClick = { model.back() }) { Text("返回") }
             Text(if (home) "阅构" else if (query.isNotBlank()) "搜索文档" else section.label, Modifier.weight(1f), style = MaterialTheme.typography.headlineLarge)
+            AppearanceButton()
             TextButton(onClick = settings) { Text("设置") }
         }
         OutlinedTextField(query, model::search, Modifier.fillMaxWidth().padding(vertical = 6.dp), singleLine = true,
@@ -111,12 +112,14 @@ internal fun Shelf(
             }
         }
         HorizontalDivider()
-        Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { model.visit(ShelfSection.FOLDERS) }) { Text("文件夹") }
-            TextButton(onClick = { model.visit(ShelfSection.STARS) }) { Text("收藏") }
-            var photos by remember { mutableStateOf(false) }
-            TextButton(onClick = { photos=true }) { Text("图片转 PDF") }
-            if(photos) PhotosToPdf { photos=false }
+        Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { model.visit(ShelfSection.FOLDERS) }) { Text("文件夹") }
+                TextButton(onClick = { model.visit(ShelfSection.STARS) }) { Text("收藏") }
+                var photos by remember { mutableStateOf(false) }
+                TextButton(onClick = { photos = true }) { Text("图片转 PDF") }
+                if (photos) PhotosToPdf { photos = false }
+            }
             Button(onClick = pick) { Text("打开 PDF") }
         }
     }
@@ -152,26 +155,42 @@ internal fun Shelf(
 @Composable private fun Meta(label: String) = Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
 
 @Composable private fun ContinueCard(book: Book, library: Library, open: (Book) -> Unit, actions: @Composable () -> Unit) {
+    val theme = LocalReadAppearance.current.theme
+    val edition = when (theme) {
+        ReadTheme.PROOF -> "修订本"
+        ReadTheme.QUEST -> "河谷勘察图志"
+        ReadTheme.PIXEL -> "存档槽 01"
+        else -> "阅读记录"
+    }
     Text("继续阅读", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleLarge)
-    Surface(shape = RoundedCornerShape(26.dp), color = MaterialTheme.colorScheme.primaryContainer, onClick = { open(book) }, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    val coverInk = if (theme.dark) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onPrimary
+    Surface(shape = RoundedCornerShape(if (theme == ReadTheme.PIXEL) 4.dp else 16.dp),
+        color = if (theme.dark) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.primary,
+        contentColor = coverInk,
+        onClick = { open(book) }, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(edition, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                ShelfArtwork(Modifier.width(84.dp).height(34.dp))
+                actions()
+            }
+            Row(Modifier.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             var cover by remember(book.id) { mutableStateOf<Bitmap?>(null) }
             DisposableEffect(book.id) {
                 val loader = if (book.encrypted) null else PdfThumbnailLoader(library.file(book.id), pageCount = 1, maxEdgePx = 192)
                 loader?.updateWindow(1..1) { _, bmp -> cover = bmp }; onDispose { loader?.close() }
             }
             Box(Modifier.width(66.dp).height(90.dp).background(MaterialTheme.colorScheme.secondaryContainer), contentAlignment = Alignment.Center) {
-                cover?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize()) } ?: Text("PDF")
+                cover?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize()) } ?: Text("PDF", color = MaterialTheme.colorScheme.onSecondaryContainer)
             }
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(book.name, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    actions()
-                }
+                Text(book.name, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
                 val progress = (book.page.toFloat() / book.pages.coerceAtLeast(1)).coerceIn(0f, 1f)
-                Meta("第 ${book.page} / ${book.pages} 页 · ${(100 * progress).toInt()}%")
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp))
-                Button(onClick = { open(book) }) { Text("继续阅读 ›") }
+                Text("第 ${book.page} / ${book.pages} 页 · ${(100 * progress).toInt()}%", style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                    color = coverInk, trackColor = coverInk.copy(alpha = .25f))
+                FilledTonalButton(onClick = { open(book) }) { Text("继续阅读 ›") }
+            }
             }
         }
     }
@@ -196,7 +215,7 @@ internal fun Shelf(
 @Composable private fun DocumentMenu(row: ShelfDocument, starred: Boolean, favorite: () -> Unit, hide: (IndexedPdf) -> Unit, remove: (Book) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val pdf = row.sources.firstOrNull(); val book = row.book
-        Box { IconButton(onClick = { menu = true }, modifier = Modifier.semantics { contentDescription = "更多操作" }) { Text("⋮") }
+        Box { IconButton(onClick = { menu = true }, modifier = Modifier.semantics { contentDescription = "更多操作：${row.name}" }) { Text("⋮") }
             DropdownMenu(menu, { menu = false }) {
                 DropdownMenuItem(text = { Text(if (starred) "取消收藏" else "收藏") }, onClick = { menu = false; favorite() })
                 if (pdf != null) DropdownMenuItem(text = { Text(if (pdf.hidden) "取消隐藏来源" else "隐藏来源") }, onClick = { menu = false; hide(pdf) })

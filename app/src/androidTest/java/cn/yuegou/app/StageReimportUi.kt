@@ -27,17 +27,30 @@ class StageReimportUi {
         fun click(label:String) = requireNotNull(dev.wait(Until.findObject(By.text(label)),10000)) { "Missing $label" }.click()
         repeat(2) {
             ActivityScenario.launch<MainActivity>(intent).use {
-                for (attempt in 0..4) {
-                    if (dev.wait(Until.hasObject(By.text("更多")),1200)) break
-                    dev.click(dev.displayWidth * 8 / 10,dev.displayHeight / 2)
+                click("全部批注")
+                val labels = listOf("导入样本笔迹", "导入样本便签", "导入样本高亮", "建议改为 15 天", "请核对这一项")
+                // The sticky page headers and excerpts make this a scrollable index on phones.
+                // The total guards against duplicates outside the currently composed viewport.
+                requireNotNull(dev.wait(Until.findObject(By.text("6 条批注 · 分布在 2 页")), 10000)) { "Unexpected annotation count" }
+                val seen = mutableSetOf<String>()
+                for (step in 0..8) {
+                    for (value in labels) {
+                        val entries = dev.findObjects(By.text(value))
+                        assertTrue("Duplicate $value", entries.size <= 1)
+                        if (entries.isNotEmpty()) seen += value
+                    }
+                    if (seen.containsAll(labels)) break
+                    val list = dev.findObject(By.scrollable(true)) ?: break
+                    if (!list.scroll(androidx.test.uiautomator.Direction.DOWN, .65f)) {
+                        // The final partial scroll may reveal the last item.
+                        for (value in labels) if (dev.hasObject(By.text(value))) seen += value
+                        break
+                    }
                 }
-                click("更多"); click("全部批注")
-                val labels = listOf("导入样本便签", "建议改为 15 天", "请核对这一项")
-                for (value in labels) {
-                    assertTrue("Missing $value", dev.wait(Until.hasObject(By.textContains(value)),8000))
-                    assertEquals("Duplicate $value",1, dev.findObjects(By.textContains(value)).size)
-                }
-                click("关闭"); click("返回书架")
+                assertEquals(labels.toSet(), seen)
+                click("关闭")
+                if (!dev.hasObject(By.text("返回书架"))) dev.click(dev.displayWidth / 4,dev.displayHeight / 2)
+                click("返回书架")
             }
         }
     }

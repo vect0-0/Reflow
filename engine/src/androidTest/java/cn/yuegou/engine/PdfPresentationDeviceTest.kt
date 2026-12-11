@@ -9,6 +9,59 @@ import org.junit.Test
 import java.io.File
 
 class PdfPresentationDeviceTest {
+    @Test fun locateOutsideCropAcrossPagesAndRestoreZoomedPosition() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val ctx = inst.targetContext
+        val file = File.createTempFile("discussion-viewport", ".pdf", ctx.cacheDir)
+        var view: PdfView? = null
+        try {
+            val doc = PdfDocument()
+            try {
+                doc.finishPage(doc.startPage(PdfDocument.PageInfo.Builder(400,800,1).create()))
+                doc.finishPage(doc.startPage(PdfDocument.PageInfo.Builder(800,400,2).create()))
+                file.outputStream().use(doc::writeTo)
+            } finally { doc.close() }
+            val ready = java.util.concurrent.CountDownLatch(1)
+            inst.runOnMainSync {
+                view = PdfView(ctx).apply { layout(0,0,320,440); open(file,1) { ready.countDown() } }
+            }
+            assertTrue(ready.await(8,java.util.concurrent.TimeUnit.SECONDS))
+            inst.runOnMainSync {
+                val v = checkNotNull(view)
+                val crop = PdfRegion(.15f,.1f,.75f,.9f)
+                v.setCrop(crop); v.restoreViewport(ReaderViewport(1,.4f,.28f,3.0))
+                val origin = checkNotNull(v.captureViewport())
+                for (page in 1..2) {
+                    v.setCrop(PdfRegion.FULL)
+                    v.reveal(page,ContentRect(.88f,.72f,.93f,.75f))
+                    val point = checkNotNull(v.pageToScreen(page,.90f,.73f))
+                    assertTrue(point.x in 0f..320f && point.y in 0f..440f)
+                    assertTrue(page in v.visiblePageNumbers())
+                    v.setCrop(crop); v.restoreViewport(origin)
+                    val restored = checkNotNull(v.captureViewport())
+                    org.junit.Assert.assertEquals(origin.page,restored.page)
+                    org.junit.Assert.assertEquals(origin.zoom,restored.zoom,.0001)
+                    org.junit.Assert.assertEquals(origin.x,restored.x,.0001f)
+                    org.junit.Assert.assertEquals(origin.y,restored.y,.0001f)
+                }
+                // Scroll from the fitted portrait page onto a landscape page without a fit command.
+                // The captured fit mode remains active but its scale still belongs to the portrait page.
+                v.setCrop(PdfRegion.FULL); v.jump(1); v.fitPage()
+                val portrait = checkNotNull(v.captureViewport())
+                val landscape = portrait.copy(page=2,y=0f)
+                v.restoreViewport(landscape)
+                v.fit(); v.restoreViewport(landscape)
+                val exact = checkNotNull(v.captureViewport())
+                assertTrue(exact.fitWholePage)
+                org.junit.Assert.assertEquals(portrait.zoom,exact.zoom,.0001)
+                v.layout(0,0,250,250)
+                org.junit.Assert.assertEquals(1.0,checkNotNull(v.captureViewport()).zoom,.0001)
+                v.reveal(2,null)
+                org.junit.Assert.assertEquals(2,v.visiblePageNumbers().first)
+            }
+        } finally { inst.runOnMainSync { view?.dispose() }; file.delete() }
+    }
+
     @Test fun croppedRasterAndOriginalCoordinateMarkAgreeAfterResize() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext

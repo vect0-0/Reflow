@@ -1,20 +1,38 @@
 package cn.yuegou.app
 
-import androidx.compose.material3.*
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 
-internal fun reflowPalette(dark: Boolean) = if (dark) darkColorScheme(
-    primary = Color(0xFFB0C7FF), onPrimary = Color(0xFF112F62),
-    primaryContainer = Color(0xFF293F67), onPrimaryContainer = Color(0xFFDFE8FF),
-    secondaryContainer = Color(0xFF343F54), onSecondaryContainer = Color(0xFFDCE4F7),
-    surface = Color(0xFF141A24), background = Color(0xFF141A24), onSurface = Color(0xFFE3E8F2),
-    surfaceContainer = Color(0xFF202937), surfaceContainerHigh = Color(0xFF293343),
-    onSurfaceVariant = Color(0xFFBEC8D9), outlineVariant = Color(0xFF445063),
-) else lightColorScheme(
-    primary = Color(0xFF405D98), onPrimary = Color.White,
-    primaryContainer = Color(0xFFDCE5FA), onPrimaryContainer = Color(0xFF20365E),
-    secondaryContainer = Color(0xFFE3E9F6), onSecondaryContainer = Color(0xFF344D78),
-    surface = Color(0xFFF8F9FD), background = Color(0xFFF8F9FD), onSurface = Color(0xFF202B40),
-    surfaceContainer = Color(0xFFEDF1F9), surfaceContainerHigh = Color(0xFFE4EAF6),
-    onSurfaceVariant = Color(0xFF515F75), outlineVariant = Color(0xFFCED6E3),
-)
+internal enum class ReadTheme(
+    val label: String, val dark: Boolean, paper: Int, desk: Int, ink: Int,
+    accent: Int, wash: Int, secondaryInk: Int, line: Int,
+) {
+    ORIGINAL("原色", false, 0xfffefa, 0xe5e8e3, 0x242a28, 0x28598a, 0xdce9f2, 0x515d56, 0xc4cbc7),
+    PROOF("校样", false, 0xfffcf7, 0xe7e4df, 0x302723, 0x993a32, 0xf3e4db, 0x68564e, 0xd1bfb5),
+    QUEST("河谷远征", false, 0xfaf9ec, 0xdae2cc, 0x25392d, 0x355e48, 0xdfe8c9, 0x526452, 0xc1cbb5),
+    PIXEL("掌机存档", false, 0xedf4e5, 0xd4ded9, 0x253e44, 0x344e6a, 0xccdfc0, 0x4d6364, 0xb3c5ba);
+
+    private fun rgb(value: Int) = Color(value or 0xff000000.toInt())
+    val deskColor = rgb(desk)
+    val accentColor = rgb(accent)
+    val scheme = (if (dark) darkColorScheme() else lightColorScheme()).let { base ->
+        val paperColor = rgb(paper)
+        val foreground = rgb(ink)
+        val container = rgb(wash)
+        val onAccent = if (accentColor.luminance() > 0.179f) Color.Black else Color.White
+        base.copy(
+            primary = accentColor, onPrimary = onAccent, primaryContainer = container, onPrimaryContainer = foreground,
+            secondary = accentColor, onSecondary = onAccent, secondaryContainer = container, onSecondaryContainer = foreground,
+            tertiary = accentColor, onTertiary = onAccent, tertiaryContainer = container, onTertiaryContainer = foreground,
+            background = paperColor, onBackground = foreground, surface = paperColor, onSurface = foreground,
+            surfaceTint = accentColor, surfaceVariant = container, onSurfaceVariant = rgb(secondaryInk),
+            surfaceContainerLowest = paperColor, surfaceContainerLow = lerp(paperColor, deskColor, .3f),
+            surfaceContainer = lerp(paperColor, deskColor, .6f), surfaceContainerHigh = deskColor,
+            surfaceContainerHighest = container, outline = rgb(secondaryInk), outlineVariant = rgb(line),
+            inverseSurface = foreground, inverseOnSurface = paperColor, inversePrimary = container,
+        )
+    }
+}

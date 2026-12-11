@@ -18,8 +18,10 @@ data class PdfRegion(val left: Float, val top: Float, val right: Float, val bott
 }
 
 /** Original page coordinates under the top-center of the viewport. */
-data class ReaderViewport(val page: Int, val x: Float, val y: Float, val zoom: Double) {
-    init { require(page > 0 && x in 0f..1f && y in 0f..1f && zoom.isFinite() && zoom > 0) }
+data class ReaderViewport(val page: Int, val x: Float, val y: Float, val zoom: Double,
+    val fitWholePage: Boolean = false, val gapAfterPagePx: Double = 0.0,
+    val viewWidth: Int = 0, val viewHeight: Int = 0) {
+    init { require(page > 0 && x in 0f..1f && y in 0f..1f && zoom.isFinite() && zoom > 0 && gapAfterPagePx.isFinite() && gapAfterPagePx >= 0) }
 }
 data class PagePoint(val page: Int, val x: Float, val y: Float)
 

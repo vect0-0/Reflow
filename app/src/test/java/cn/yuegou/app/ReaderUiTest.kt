@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReaderUiTest {
+    @Test fun reviewIndexUsesActualPageAndReadingPositionAndCountsNestedReplies() {
+        fun mark(id: String, page: Int, x: Float, y: Float) = cn.yuegou.engine.NativeMark(id, page, "discussion",
+            listOf(cn.yuegou.engine.ContentRect(x, y, x + .05f, y + .05f)), "comment", 0)
+        val a = mark("left", 2, .1f, .2f)
+        val b = mark("right", 2, .4f, .2f)
+        val c = mark("bottom", 2, .1f, .7f)
+        val d = mark("next", 10, .1f, .1f)
+        val reply = a.copy(id = "answer", kind = "reply", parentId = a.id)
+        val pages = reviewPages(listOf(d, b, reply, c, a))
+        assertEquals(listOf(2, 10), pages.keys.toList())
+        assertEquals(listOf(a, b, c), pages[2])
+        assertEquals(mapOf("left" to 2, "next" to 0), reviewReplyCounts(listOf(a, d),
+            listOf(reply, reply.copy(id = "follow-up", parentId = reply.id), reply.copy(id = "orphan", parentId = "missing"))))
+    }
+
     @Test fun sixDistinctNamedColorsAndCustomRgb() {
         assertEquals(6,InkColors.common.map { it.first }.distinct().size)
         assertEquals(6,InkColors.common.map { it.second }.distinct().size)

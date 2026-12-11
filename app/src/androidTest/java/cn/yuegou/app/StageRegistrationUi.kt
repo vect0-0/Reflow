@@ -59,7 +59,7 @@ class StageRegistrationUi {
     private fun menu() {
         repeat(4) {
             if (!device.hasObject(By.text("更多"))) {
-                val p = surface(); device.click(p.right-40,p.centerY()); device.wait(Until.hasObject(By.text("更多")),1200)
+                val p = surface(); device.click(p.left + p.width()/4,p.centerY()); device.wait(Until.hasObject(By.text("更多")),1200)
             }
         }
         click("更多")

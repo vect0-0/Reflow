@@ -193,6 +193,9 @@ class HighlightInteractionTest {
             await("Need author and comment inputs") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Lin";it.last().text="Please review" }
             click("完成"); description("查看Lin的批注").click();shown("Please review")
             click("写回复")
+            // The saved byline is collapsed during ordinary replies.
+            assertEquals(1, device.findObjects(fields).size)
+            click("更改署名")
             await("Need reply input") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Chen"; it.last().text="Confirmed" }
             click("回复");shown("Confirmed");click("关闭")
             touch(reader,r,true);click("取消高亮");chrome(reader);click("保存")
@@ -220,7 +223,7 @@ class HighlightInteractionTest {
             assertTrue(db(f.id).isEmpty())
             backFromEditor(); click("保存并离开")
             val saved = rows(f.id,"Save on exit lost unfinished note") { it.size == 1 && it.single().body == note }.single()
-            click("继续阅读 ›"); description("查看未署名的批注").click(); click("编辑")
+            click("继续阅读 ›"); description("查看未署名的批注").click(); description("批注操作").click(); click("编辑")
             shown("编辑批注")
             requireNotNull(device.wait(Until.findObject(By.clazz("android.widget.EditText").text(note)), timeout)).text = "discard this revision"
             click("取消"); click("放弃输入"); shown(note); click("关闭"); chrome(reader); click("返回书架"); shown("继续阅读 ›")

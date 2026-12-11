@@ -5,11 +5,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -23,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.navigation.compose.*
@@ -36,11 +37,10 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.map
 
-private val Context.settings by preferencesDataStore("settings")
+private val Context.settings by preferencesDataStore("settings", produceMigrations = { listOf(AppearanceMigration(it)) })
 internal typealias LeaveGuard = (() -> Unit) -> Unit
 
 private val sortKey = androidx.datastore.preferences.core.stringPreferencesKey("shelfSort")
-private val darkKey = booleanPreferencesKey("dark")
 
 class MainActivity : ComponentActivity() {
     private val incoming = Channel<Uri>(Channel.CONFLATED)
@@ -51,22 +51,24 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val clear = android.graphics.Color.TRANSPARENT
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.light(clear, clear), navigationBarStyle = SystemBarStyle.light(clear, clear))
         if (savedInstanceState == null) receive(intent)
         val library = Library(applicationContext)
-        setContent { Reflow(library, incoming) }
+        setContent { Reflow(this, library, incoming) }
     }
 }
 
 @Composable
-private fun Reflow(library: Library, incoming: Channel<Uri>) {
+private fun Reflow(activity: ComponentActivity, library: Library, incoming: Channel<Uri>) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val directory = remember(library) { DirectoryLibrary(ctx.applicationContext) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val systemDark = isSystemInDarkTheme()
-    val dark by remember(systemDark) { ctx.settings.data.map { it[darkKey] ?: systemDark } }.collectAsState(systemDark)
+    val appearance by remember(ctx) { ctx.settings.data.map { it.readAppearance() } }
+        .collectAsState(emptyPreferences().readAppearance())
     val shelfSort by remember { ctx.settings.data.map { prefs -> ShelfSort.entries.find { it.name == prefs[sortKey] } ?: ShelfSort.RECENT } }.collectAsState(ShelfSort.RECENT)
     var books by remember { mutableStateOf<List<Book>>(emptyList()) }
     var roots by remember { mutableStateOf<List<AuthorizedRoot>>(emptyList()) }
@@ -178,8 +180,10 @@ private fun Reflow(library: Library, incoming: Channel<Uri>) {
         val leave = nav.currentBackStackEntry?.id?.let(leaveGuards::get)
         if (leave != null) leave { open(uri, null) } else open(uri, null)
     } }
-    val palette = reflowPalette(dark)
-    MaterialTheme(colorScheme = palette) {
+    AppearanceHost(activity, appearance,
+        setTheme = { theme -> scope.launch { ctx.settings.edit { it[themeKey] = theme.name } } },
+        setWarm = { warm -> scope.launch { ctx.settings.edit { it[warmKey] = warm } } },
+    ) {
         Surface(Modifier.fillMaxSize()) { Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
             NavHost(nav, "shelf") {
                 composable("shelf") {
@@ -208,7 +212,7 @@ private fun Reflow(library: Library, incoming: Channel<Uri>) {
                     TextButton(onClick = { nav.popBackStack() }) { Text("返回书架") }
                     Text("设置", style = MaterialTheme.typography.headlineMedium)
                     TextButton(onClick = { nav.navigate("roots") }) { Text("目录管理") }
-                    Row(verticalAlignment = Alignment.CenterVertically) { Text("深色主题", Modifier.weight(1f)); Switch(dark, { value -> scope.launch { ctx.settings.edit { it[darkKey] = value } } }) }
+                    AppearanceButton()
                 } }
                 composable("read/{id}") { entry ->
                     val id = entry.arguments?.getString("id")

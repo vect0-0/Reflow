@@ -59,6 +59,34 @@ internal class PdfLayout(ratios: DoubleArray, private val gap: Double) {
     }
 }
 
+/** 仅屏幕合成使用，不进入渲染缓存、批注或交付文件。 */
+data class PdfDisplayStyle(
+    val desk: Int = 0xffcccccc.toInt(), val loadingText: Int = 0xff444444.toInt(),
+    val selectionHandle: Int = 0xff4954b8.toInt(), val pageOverlay: Int = 0,
+    val pageTones: PdfPageTones? = null,
+)
+
+/** Change luminance between paper and ink while retaining chroma differences for charts. */
+data class PdfPageTones(val paper: Int, val ink: Int) {
+    internal fun matrix(): FloatArray {
+        val luma = floatArrayOf(.299f, .587f, .114f)
+        val chroma = .65f
+        val result = FloatArray(20)
+        for (channel in 0..2) {
+            val shift = 16 - 8 * channel
+            val black = (ink ushr shift) and 255
+            val white = (paper ushr shift) and 255
+            // out = black + (white - black) * Y/255 + chroma * (input - Y)
+            val slope = (white - black) / 255f - chroma
+            for (source in 0..2) result[5 * channel + source] = slope * luma[source]
+            result[5 * channel + channel] += chroma
+            result[5 * channel + 4] = black.toFloat()
+        }
+        result[18] = 1f // retain alpha
+        return result
+    }
+}
+
 /** 所有公开方法均在主线程调用。宿主永久离开阅读器时须调用 dispose() 释放资源。 */
 class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudget = PdfRenderBudget.single()) : FrameLayout(context) {
     var pageCount = 0
@@ -106,6 +134,18 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private val paper = Paint().apply { color = Color.WHITE }
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val markPaint = Paint()
+    private val pageOverlay = Paint()
+    private var displayStyle = PdfDisplayStyle()
+    fun setDisplayStyle(style: PdfDisplayStyle) {
+        if (displayStyle == style) return
+        displayStyle = style
+        pageOverlay.color = style.pageOverlay
+        paper.color = style.pageTones?.paper ?: Color.WHITE
+        text.color = style.pageTones?.ink ?: Color.DKGRAY
+        bitmapPaint.colorFilter = style.pageTones?.let { android.graphics.ColorMatrixColorFilter(it.matrix()) }
+        loading.setTextColor(style.loadingText)
+        invalidate()
+    }
     private val dest = RectF()
     private val loading = LoadingOverlay(context)
 
@@ -277,6 +317,34 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         return if (u in 0f..1f && v in 0f..1f) PagePoint(i + 1, crop.originalX(u), crop.originalY(v)) else null
     }
 
+    val projectionVersion: Long get() = viewportVersion
+
+    /** Only pages whose paper intersects the visible area, excluding the gaps. */
+    fun visiblePageNumbers(): IntRange {
+        val m = pdfLayout ?: return IntRange.EMPTY
+        if (height <= 0 || width <= 0) return IntRange.EMPTY
+        val w = paperWidth
+        var first = m.pageAt(y, w)
+        if (m.top(first,w) + m.height(first,w) <= y) first++
+        var last = m.pageAt(y + height, w)
+        if (m.top(last,w) >= y + height) last--
+        return (first+1)..(last+1)
+    }
+
+    /** Pan to the target at the current scale. Keep the first line near the upper third. */
+    fun reveal(page: Int, target: ContentRect?) {
+        val m = pdfLayout ?: return
+        if (page !in 1..m.count) return
+        if (target == null) { jump(page); return }
+        stopFling()
+        val w = paperWidth
+        val left = crop.localX(target.left) * w
+        val right = crop.localX(target.right) * w
+        x = if (right-left > width) left else (left+right-width)/2
+        y = m.top(page-1,w) + crop.localY((target.top+target.bottom)/2) * m.height(page-1,w) - height * .35
+        update()
+    }
+
     /** Does not clamp; offscreen original points stay offscreen. */
     fun pageToScreen(page: Int, u: Float, v: Float): android.graphics.PointF? {
         val m = pdfLayout ?: return null
@@ -285,11 +353,12 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             (m.top(page-1, paperWidth) - y + crop.localY(v) * m.height(page-1, paperWidth)).toFloat())
     }
 
-    private fun anchor(w: Double, viewWidth: Int): ReaderViewport? {
+    private fun anchor(w: Double, viewWidth: Int, viewHeight: Int = height): ReaderViewport? {
         val m = pdfLayout ?: return null
         val i = m.pageAt(y, w)
         return ReaderViewport(i + 1, crop.originalX(((x + viewWidth / 2.0) / w).toFloat().coerceIn(0f,1f)),
-            crop.originalY(((y - m.top(i,w)) / m.height(i,w)).toFloat().coerceIn(0f,1f)), zoom)
+            crop.originalY(((y - m.top(i,w)) / m.height(i,w)).toFloat().coerceIn(0f,1f)), zoom, wholePage,
+            max(0.0, y - m.top(i,w) - m.height(i,w)), viewWidth, viewHeight)
     }
     fun captureViewport(): ReaderViewport? = anchor(paperWidth, width)
     fun restoreViewport(value: ReaderViewport) {
@@ -298,9 +367,15 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         if (value.page !in 1..m.count) return
         stopFling()
         val i = value.page - 1
-        zoom = if (wholePage) fittedWidth(width,height,m.height(i,1.0))/width else value.zoom.coerceAtMost(8.0)
+        wholePage = value.fitWholePage
+        val resized = value.viewWidth != width || value.viewHeight != height
+        zoom = when {
+            wholePage && resized -> fittedWidth(width,height,m.height(i,1.0))/width
+            wholePage -> value.zoom
+            else -> value.zoom.coerceAtMost(8.0)
+        }
         x = crop.localX(value.x) * paperWidth - width / 2.0
-        y = m.top(i,paperWidth) + crop.localY(value.y).coerceIn(0f,1f) * m.height(i,paperWidth)
+        y = m.top(i,paperWidth) + crop.localY(value.y).coerceIn(0f,1f) * m.height(i,paperWidth) + value.gapAfterPagePx
         update()
     }
 
@@ -377,7 +452,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         pendingAnchor?.let { pendingAnchor = null; restoreViewport(it); return }
         if (oldw <= 0 || oldh <= 0) { jump(requested); return }
         val before = max(1.0, (oldw * zoom).roundToInt().toDouble())
-        anchor(before, oldw)?.let(::restoreViewport)
+        anchor(before, oldw, oldh)?.let(::restoreViewport)
     }
 
     private var fx = 0f
@@ -588,7 +663,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(Color.LTGRAY)
+        canvas.drawColor(displayStyle.desk)
         val v = currentViewport() ?: return
         val w = paperWidth
         for (p in v.pages) {
@@ -653,16 +728,19 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 }
                 canvas.restoreToCount(save)
             }
+            if (displayStyle.pageOverlay != 0) {
+                canvas.drawRect((-x).toFloat(), p.top.toFloat(), (w - x).toFloat(), bottom.toFloat(), pageOverlay)
+            }
             selection?.takeIf { it.page == p.index+1 }?.let { s ->
                 val save = canvas.save()
                 canvas.clipRect((-x).toFloat(),p.top.toFloat(),(w-x).toFloat(),bottom.toFloat())
-                handlePaint.color = 0x665768EB
+                handlePaint.color = (displayStyle.selectionHandle and 0x00ffffff) or 0x66000000
                 for (r in s.rects) canvas.drawRect((crop.localX(r.left)*w-x).toFloat(), (p.top+crop.localY(r.top)*p.height).toFloat(),
                     (crop.localX(r.right)*w-x).toFloat(), (p.top+crop.localY(r.bottom)*p.height).toFloat(),handlePaint)
                 canvas.restoreToCount(save)
             }
         }
-        handlePaint.color = 0xff4954b8.toInt(); handlePaint.strokeWidth = 2*density
+        handlePaint.color = displayStyle.selectionHandle; handlePaint.strokeWidth = 2*density
         for (h in handles()) {
             canvas.drawLine(h.tip.x,h.tip.y,h.cx,h.cy,handlePaint)
             canvas.drawCircle(h.cx,h.cy,8*density,handlePaint)
@@ -897,6 +975,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         }
         private val metrics = Paint.FontMetrics()
         init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
+
+        fun setTextColor(color: Int) { paint.color = color; invalidate() }
 
         fun show(text: String, animate: Boolean = false) {
             if (text == message && this.animate == animate) return

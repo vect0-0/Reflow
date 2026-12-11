@@ -79,8 +79,16 @@ let amounts = edited.findString("275 元",withOptions:[]).filter { $0.pages.firs
 expect(amounts.count == 2,"both amounts remain on form page"); if amounts.count == 2 { comment("请核对这一项",amounts[1].bounds(for:a)) }
 for (orig,new,type,text) in [(srcA,a,"Highlight","导入样本高亮"),(srcA,a,"Text","导入样本便签"),(srcB,b,"Ink","导入样本笔迹")] {
     let ref = orig.annotations.first { $0.type == type && $0.contents == text }
-    let found = new.annotations.filter { $0.type == type && $0.contents == text }
-    expect(found.count == 1 && ref != nil && found.contains { overlaps($0.bounds,ref!.bounds) },"imported annotation retained once in place: \(text)")
+    if type == "Highlight", let ref = ref {
+        // A legacy Highlight with /Contents becomes an independent highlight and an anchored discussion.
+        let highlights = new.annotations.filter { $0.type == "Highlight" && overlaps($0.bounds,ref.bounds) }
+        expect(highlights.count == 1 && (highlights.first?.contents ?? "").isEmpty, "independent imported highlight remains once at original position")
+        let discussions = pages(edited).flatMap(\.annotations).filter { $0.contents == text }
+        expect(discussions.count == 1 && discussions.first?.type == "Underline" && discussions.first?.page === new && discussions.contains { overlaps($0.bounds,ref.bounds) }, "imported highlight comment retained once at original position")
+    } else {
+        let found = new.annotations.filter { $0.type == type && $0.contents == text }
+        expect(found.count == 1 && ref != nil && found.contains { overlaps($0.bounds,ref!.bounds) },"imported annotation retained once in place: \(text)")
+    }
 }
 let nameWidget = a.annotations.first { $0.type == "Widget" && $0.fieldName == "registration_name" }
 let nameInBox = edited.findString(expectedName,withOptions:[]).contains { $0.pages.first === a && nameArea.intersects($0.bounds(for:a)) }

@@ -63,12 +63,9 @@ tap(label(fixture))
 label('12 / 15')
 def removal_prompt():
     tap(label('返回书架'))
-    # 菜单必须来自测试书所在行；确认弹窗再次核对精确文件名再执行移除。
-    row = list(map(int, re.findall(r'\d+', label(fixture).get('bounds'))))
-    def same_row(n):
-        bounds = list(map(int, re.findall(r'\d+', n.get('bounds'))))
-        return n.get('content-desc') == '更多操作' and bounds[1] <= (row[1]+row[3])//2 <= bounds[3]
-    tap(find(same_row))
+    # 仅选取以夹具文件名标识的菜单，确认弹窗再核对文件名。
+    label(fixture)
+    tap(find(lambda n: n.get('content-desc') == f'更多操作：{fixture}'))
     tap(label('从书架移除'))
     label(f'将移除《{fixture}》的本地副本、已保存的修改、阅读进度、书签和批注。这些记录不能从原件恢复；来源 PDF 不会被删除。')
 

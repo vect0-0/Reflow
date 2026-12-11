@@ -53,17 +53,10 @@ public class PdfAcceptanceTest {
 
     private void removePrompt() {
         // 仅操作夹具对应的菜单，不触碰书架中的其他文档。
-        // Compose may flatten the card into siblings. Match the overflow whose vertical
-        // bounds intersect this title's center, then verify the dialog names our fixture.
-        int titleY = text(FILE).getVisibleCenter().y;
-        UiObject2 match = null;
-        for (UiObject2 menu : device.findObjects(By.desc("更多操作"))) {
-            android.graphics.Rect b = menu.getVisibleBounds();
-            if (b.top <= titleY && titleY < b.bottom) {
-                assertNull("Ambiguous fixture menu", match); match = menu;
-            }
-        }
-        assertNotNull("Missing menu for " + FILE, match);
+        text(FILE);
+        BySelector menu = By.desc("更多操作：" + FILE);
+        UiObject2 match = get(menu);
+        assertEquals("Ambiguous fixture menu", 1, device.findObjects(menu).size());
         match.click();
         text("从书架移除").click();
         get(By.textContains("《" + FILE + "》"));
