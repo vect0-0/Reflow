@@ -8,12 +8,10 @@ adb="${ANDROID_HOME:-$HOME/Library/Android/sdk}/platform-tools/adb"
 api=$("$adb" -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')
 base="${REFLOW_TEST_REPORT_DIR:-build/reports/device-tests}/api${api}"
 mkdir -p "$base"
-rc=0
+apks=$(mktemp -d)
+trap 'rm -rf "$apks"' EXIT
 for module in storage engine; do
-  pkg="cn.yuegou.$module.test"
   apk="$module/build/outputs/apk/androidTest/debug/$module-debug-androidTest.apk"
-  "$adb" -s "$serial" install -r -t "$apk"
-  "$adb" -s "$serial" shell am instrument -w "$pkg/androidx.test.runner.AndroidJUnitRunner" > "$base/$module-tests.txt"
-  grep -E 'OK \([0-9]+ tests?\)' "$base/$module-tests.txt" || { printf '%s failed; see %s/%s-tests.txt\n' "$module" "$base" "$module"; rc=1; }
+  ln -s "$PWD/$apk" "$apks/"
 done
-exit "$rc"
+python3 -IB tools/pdf-stage-device.py "$serial" "$apks" "$base/run-$(date +%s)-$$" --libraries

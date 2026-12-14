@@ -1,44 +1,149 @@
 #!/usr/bin/env python3
-"""Usage: python3 -I tools/pdf-stage-upgrade.py emulator-N BASELINE.apk CANDIDATE_DIR QA-TEST.apk NEW_DIR
-Use a disposable API 26 emulator with SQLite CLI. Refuses any populated book database.
-Seeds only rows into the genuine baseline-created v6 schema and tests the actual same-signature upgrade.
-"""
-import argparse, hashlib, json, os, re, shlex, struct, subprocess, sys, time
+"""Check a real v8 -> v10 upgrade on a fresh API 26/36 emulator. No uninstall or data reset."""
+import argparse
+import hashlib
+import json
+import os
 from pathlib import Path
-p=argparse.ArgumentParser(description=__doc__)
-p.add_argument('serial'); p.add_argument('baseline',type=Path);p.add_argument('candidate',type=Path);p.add_argument('test',type=Path);p.add_argument('out',type=Path)
-a=p.parse_args(); root=Path(__file__).resolve().parents[1]
-if not re.fullmatch(r'emulator-[0-9]+',a.serial):p.error('test emulator required')
-adb=[str(Path(os.environ.get('ANDROID_HOME') or Path.home()/'Library/Android/sdk')/'platform-tools/adb'),'-s',a.serial]; pkg='cn.yuegou.app'
-def cmd(*args,stdin=None): return subprocess.run(adb+list(map(str,args)),input=stdin,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,check=True,timeout=180).stdout
-def shell(*args): return cmd('shell',shlex.join(args)).decode().strip()
-def db(sql):return shell('run-as',pkg,'sqlite3','databases/library.db',sql)
-def put(path,data):cmd('shell','-T',f'run-as {pkg} sh -c "cat >{path}"',stdin=data)
-def uid():return re.search(r'userId=(\d+)',shell('dumpsys','package',pkg))[1]
-def digest(b):return hashlib.sha256(b).hexdigest()
-if shell('getprop','ro.kernel.qemu')!='1' or shell('getprop','ro.build.version.sdk')!='26':p.error('API 26 emulator required')
-if 'package:'+pkg in shell('pm','list','packages',pkg).splitlines():
-    existing=db('pragma user_version;select count(*) from books;')
-    if existing!='6\n0':p.error('Use an empty isolated emulator; v6 preinstalled with zero books is also allowed')
-a.out.mkdir(parents=True,exist_ok=False)
-def install(apk):assert 'Success' in cmd('install','-r','-t',apk).decode()
-install(a.baseline); shell('am','start','-W','-n',pkg+'/.MainActivity'); shell('am','force-stop',pkg)
-assert db('pragma user_version;select count(*) from books;')=='6\n0'
-source=(root/'app/src/debug/assets/reflow-acceptance-15.pdf').read_bytes(); book=digest(source)
-shell('run-as',pkg,'mkdir','-p','files/library','shared_prefs'); put('files/library/'+book+'.pdf',source)
-rect=struct.pack('>ffff',.25,.45,.46,.49).hex()
-db(f"BEGIN; INSERT INTO books(id,name,pages,opened,encrypted,opened_at) VALUES('{book}','stage-upgrade-15.pdf',15,1,0,1600000000); INSERT INTO item_flags VALUES('{book}',0,1); INSERT INTO bookmarks VALUES('{book}',12); INSERT INTO page_notes VALUES('{book}',12,'升级前的整页便签'); INSERT INTO annotations VALUES('{book}','stage-legacy-highlight',12,0,1,'验',X'{rect}',NULL,100,100,1155327); COMMIT;")
-put('shared_prefs/library_positions.xml',f'<?xml version="1.0"?><map><int name="{book}" value="12"/></map>'.encode())
-# Valid legacy-format .rfb archive of this original with a page 12 note and bookmark.
-def i(n):return struct.pack('>i',n)
-def text(s):b=s.encode();return i(len(b))+b
-b=i(0x52464231)+i(1)+struct.pack('>H',64)+book.encode()+text('stage-upgrade-15.pdf')+i(15)+i(12)+bytes([0,1,0])+i(1)+i(12)+i(1)+i(12)+text('升级前的整页便签')+i(0)+struct.pack('>q',len(source))+source
-backup=b+hashlib.sha256(b).digest();path='/sdcard/Download/stage-upgrade-'+str(time.time_ns())+'.rfb'; f=a.out/'legacy.rfb';f.write_bytes(backup);cmd('push',f,path)
-queries={'version':'pragma user_version','book':'select id,name,pages,encrypted from books','flags':'select * from item_flags','bookmark':'select * from bookmarks','note':'select * from page_notes','highlight':'select id,page,quote,hex(boxes),color from annotations'}
-def snapshot():return {k:db(v) for k,v in queries.items()} | {'uid':uid(),'source_sha':digest(cmd('exec-out','run-as',pkg,'cat','files/library/'+book+'.pdf')),'external_backup_sha':digest(cmd('exec-out','cat',path))}
-before=snapshot(); before['old_pref']=shell('run-as',pkg,'cat','shared_prefs/library_positions.xml');(a.out/'before.json').write_text(json.dumps(before,ensure_ascii=False,indent=2));assert before['source_sha']==book and before['external_backup_sha']==digest(backup)
-install(a.candidate/'app-debug.apk');shell('am','start','-W','-n',pkg+'/.MainActivity');time.sleep(1);after=snapshot();after['position']=db('select position from books');(a.out/'after.json').write_text(json.dumps(after,ensure_ascii=False,indent=2));assert after['position']=='12' and after['version']=='7';assert all(before[k]==after[k] for k in ['book','flags','bookmark','note','highlight','uid','source_sha','external_backup_sha'])
-install(a.test);shell('input','keyevent','KEYCODE_WAKEUP');shell('wm','dismiss-keyguard');shell('svc','power','stayon','true')
-result=shell('am','instrument','-w','-e','class','cn.yuegou.app.StageUpgradeUi#upgradeReopensEditDelete','-e','stageUpgrade','yes',pkg+'.test/androidx.test.runner.AndroidJUnitRunner');(a.out/'ui.txt').write_text(result);print(result);assert 'OK (1 test)' in result
-last=snapshot();last['position']=db('select position from books');(a.out/'final.json').write_text(json.dumps(last,ensure_ascii=False,indent=2));assert all(before[k]==last[k] for k in ['book','flags','bookmark','highlight','uid','source_sha','external_backup_sha']);assert last['position']=='12'
-(a.out/'sha.json').write_text(json.dumps({str(f):digest(f.read_bytes()) for f in [a.baseline,a.candidate/'app-debug.apk',a.test]},indent=2));print(a.out)
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from device_gate import ROOT, install, run
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("serial")
+for arg in ("baseline", "candidate", "test", "out"):
+    parser.add_argument(arg, type=Path)
+a = parser.parse_args()
+if not __debug__ or not re.fullmatch(r"emulator-\d+", a.serial):
+    parser.error("Use a test emulator with assertions enabled")
+sdk = Path(os.environ.get("ANDROID_HOME") or Path.home() / "Library/Android/sdk")
+adb = [str(sdk / "platform-tools/adb"), "-s", a.serial]
+pkg = "cn.yuegou.app"
+candidate = a.candidate / "app-debug.apk"
+signer = sorted((sdk / "build-tools").glob("*/apksigner"))[-1]
+
+
+def cmd(*args, stdin=None):
+    return subprocess.run(adb + list(args), input=stdin, stdout=subprocess.PIPE,
+                          check=True, timeout=180).stdout
+
+
+def shell(*args):
+    return cmd("shell", shlex.join(args)).decode().strip()
+
+
+def db(sql):
+    return shell("run-as", pkg, "sqlite3", "databases/library.db", sql)
+
+
+def launch():
+    shell("am", "start", "-S", "-W", "-n", pkg + "/.MainActivity")
+    time.sleep(2)
+    shell("am", "force-stop", pkg)
+
+
+def put(path, data):
+    cmd("shell", "-T", f'run-as {pkg} sh -c "cat >{path}"', stdin=data)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def certificate(apk):
+    output = subprocess.check_output([signer, "verify", "--print-certs", apk], text=True)
+    certs = re.findall(r"^Signer #\d+ certificate SHA-256 digest: (\w+)$", output, re.M)
+    assert len(certs) == 1
+    return certs[0]
+
+
+if shell("getprop", "ro.kernel.qemu") != "1" or shell("getprop", "ro.build.version.sdk") not in {"26", "36"}:
+    parser.error("API 26/36 emulator required")
+if shell("pm", "list", "packages", pkg):
+    parser.error("Requires a fresh, isolated emulator without Reflow installed")
+if len({certificate(apk) for apk in [a.baseline, candidate, a.test]}) != 1:
+    parser.error("Signing certificates do not match. Nothing was installed.")
+a.out.mkdir(parents=True, exist_ok=False)
+(a.out / "sha.json").write_text(json.dumps({f.name: digest(f.read_bytes())
+    for f in (candidate, a.test)} | {"baseline": digest(a.baseline.read_bytes())}, indent=2))
+install(adb, a.baseline, a.out, "baseline-")
+launch()
+assert db("pragma user_version; select count(*) from books;") == "8\n0"
+source = (ROOT / "app/src/debug/assets/reflow-acceptance-15.pdf").read_bytes()
+book = digest(source)
+second = source + b"\n% separate fixture\n"
+saved_id = digest(second)
+asset = f"files/working/{saved_id}/saved-upgrade.pdf"
+shell("run-as", pkg, "mkdir", "-p", "files/library", f"files/working/{saved_id}")
+put(f"files/library/{book}.pdf", source)
+put(f"files/library/{saved_id}.pdf", second)
+put(asset, source)
+rect = struct.pack(">ffff", .25, .45, .46, .49).hex()
+db(f"""BEGIN;
+INSERT INTO books(id,name,pages,opened,opened_at,position) VALUES('{book}','stage-upgrade-15.pdf',15,2,1600000000,12);
+INSERT INTO books(id,name,pages,opened,opened_at,position,revision,working_asset)
+VALUES('{saved_id}','saved.pdf',15,1,1500000000,5,1,'saved-upgrade.pdf');
+INSERT INTO item_flags VALUES('{book}',0,1);
+INSERT INTO bookmarks VALUES('{book}',12);
+INSERT INTO page_notes VALUES('{book}',12,'升级前的整页便签');
+INSERT INTO annotations(book_id,id,page,start,end,quote,boxes,body,created,updated,color)
+VALUES('{book}','stage-legacy-highlight',12,0,1,'验',X'{rect}',NULL,100,100,1155327);
+INSERT INTO book_sources VALUES('v8-source','{book}','alias.pdf',NULL,{len(source)});
+COMMIT;""")
+
+# External legacy-format archive must survive untouched.
+def text(value):
+    data = value.encode()
+    return struct.pack(">i", len(data)) + data
+
+
+archive = (struct.pack(">iiH", 0x52464231, 1, 64) + book.encode() + text("stage-upgrade-15.pdf")
+           + struct.pack(">iiBBBiiii", 15, 12, 0, 1, 0, 1, 12, 1, 12) + text("升级前的整页便签")
+           + struct.pack(">iq", 0, len(source)) + source)
+backup = archive + hashlib.sha256(archive).digest()
+path = f"/sdcard/Download/stage-upgrade-{time.time_ns()}.rfb"
+cmd("shell", "-T", "cat >" + path, stdin=backup)
+
+
+def snapshot(name):
+    result = {
+        "uid": re.search(r"(?:userId|appId)=(\d+)", shell("dumpsys", "package", pkg))[1],
+        "books": db("SELECT id,name,pages,encrypted,position,revision,working_asset FROM books ORDER BY id"),
+        "bookmark": db("SELECT * FROM bookmarks"), "note": db("SELECT * FROM page_notes"),
+        "flags": db("SELECT * FROM item_flags"), "source": db("SELECT id,book_id,name FROM book_sources"),
+        "highlight": db("SELECT id,page,quote,hex(boxes),color,kind FROM annotations"),
+        "backup": digest(cmd("exec-out", "cat", path))
+    }
+    for relative, expected in [(asset, book), (f"files/library/{book}.pdf", book),
+                               (f"files/library/{saved_id}.pdf", saved_id)]:
+        result[relative] = digest(cmd("exec-out", "run-as", pkg, "cat", relative))
+        assert result[relative] == expected
+    assert result["backup"] == digest(backup)
+    (a.out / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    return result
+
+
+before = snapshot("v8")
+install(adb, candidate, a.out)
+for iteration in range(2):
+    launch()
+    assert db("PRAGMA user_version; PRAGMA foreign_key_check;") == "10"
+    assert db("SELECT count(*) FROM items WHERE book_id=item_id; SELECT count(*) FROM personal_notes;") == "2\n0"
+    assert snapshot(f"upgraded-{iteration}") == before
+install(adb, a.test, a.out)
+shell("input", "keyevent", "KEYCODE_WAKEUP")
+shell("wm", "dismiss-keyguard")
+result = run(adb, "app", a.out / "ui.txt", "cn.yuegou.app.StageUpgradeUi",
+             ["-e", "stageUpgrade", "yes"], timeout=420)
+if not result["ok"]:
+    sys.exit(1)
+assert db(f"SELECT position FROM books WHERE id='{book}'") == "12"
+assert db("PRAGMA foreign_key_check") == ""
+assert digest(cmd("exec-out", "cat", path)) == digest(backup)
+assert digest(cmd("exec-out", "run-as", pkg, "cat", f"files/library/{book}.pdf")) == book
