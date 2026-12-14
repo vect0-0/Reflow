@@ -58,8 +58,14 @@ class StageRegistrationUi {
     }
     private fun menu() {
         repeat(4) {
-            if (!device.hasObject(By.text("更多"))) {
-                val p = surface(); device.click(p.left + p.width()/4,p.centerY()); device.wait(Until.hasObject(By.text("更多")),1200)
+            if (!device.hasObject(By.text("返回书架"))) {
+                surface()
+                active.onActivity { check(requireNotNull(tree(it.window.decorView)).performClick()) }
+                device.wait(Until.hasObject(By.text("返回书架")), 1200)
+            }
+            if (!device.hasObject(By.text("更多"))) device.findObject(By.text("适合宽度"))?.let {
+                device.swipe(device.displayWidth - 35, it.visibleCenter.y, 25, it.visibleCenter.y, 20)
+                device.waitForIdle()
             }
         }
         click("更多")
@@ -75,12 +81,12 @@ class StageRegistrationUi {
         for (attempt in 1..3) {
             val center = pos((first.left+first.right)/2,(first.top+first.bottom)/2)
             device.executeShellCommand("input swipe ${center.x} ${center.y} ${center.x} ${center.y} 850")
-            shown = device.wait(Until.hasObject(By.text("写批注")),1600)
+            shown = device.wait(Until.hasObject(By.text("写 PDF 批注")),1600)
             if (shown) break
         }; check(shown) { "Selection toolbar missing for $term" }
         val center=pos((first.left+first.right)/2,(first.top+first.bottom)/2);val tip=pos(first.right,first.bottom);val end=pos((last.left+last.right)/2,(last.top+last.bottom)/2)
         val scale=ctx.resources.displayMetrics.density;val hx=(tip.x+8*scale).roundToInt();val hy=(tip.y+9*scale).roundToInt()
-        device.swipe(hx,hy,hx+end.x-center.x,hy+end.y-center.y,26); click("写批注")
+        device.swipe(hx,hy,hx+end.x-center.x,hy+end.y-center.y,26); click("写 PDF 批注")
         find(By.textContains(term));device.findObjects(By.clazz("android.widget.EditText")).last().text=comment
         if(!device.hasObject(By.text("完成"))) { device.pressBack(); device.waitForIdle() }
         click("完成"); device.waitForIdle()
@@ -114,10 +120,12 @@ class StageRegistrationUi {
         // Remove only this synthetic fixture's content-addressed book from an earlier replay.
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(source.readBytes()).joinToString("") { "%02x".format(it) }
         cn.yuegou.storage.Library(ctx).apply { list().firstOrNull { it.id == digest && it.name.matches(Regex("stage-[a-zA-Z0-9_-]+\\.pdf")) }?.let { remove(it.id) } }
-        val uri=FileProvider.getUriForFile(ctx,"${ctx.packageName}.originals",source,source.name)
+        val uri=FileProvider.getUriForFile(ctx,"${ctx.packageName}.fixtures",source,source.name)
         val intent=Intent(Intent.ACTION_VIEW).setClass(ctx,MainActivity::class.java).setDataAndType(uri,"application/pdf").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         ActivityScenario.launch<MainActivity>(intent).use { a ->
             active = a; surface(); device.waitForIdle(); SystemClock.sleep(500)
+            device.findObject(By.text(Pattern.compile("Got it|知道了", Pattern.CASE_INSENSITIVE))
+                .pkg("com.android.systemui"))?.click()
             mark(a,source,"付款期限 30 天",0,"建议改为 15 天");mark(a,source,"275 元",1,"请核对这一项")
             menu();click("填写、签名与页面整理");click("交互表单");find(By.clazz("android.widget.EditText")).text="报名甲";click("registration_attend");click("原页编辑")
             val image=text("图片").visibleBounds
@@ -135,7 +143,7 @@ class StageRegistrationUi {
             click("页面整理");val second=find(By.textStartsWith("2. $base"));val row=second.parent!!
             val grips=device.findObjects(By.text("拖动")).map { it.visibleCenter }.sortedBy { it.y }
             check(grips.size==2); device.drag(grips[1].x,grips[1].y,grips[0].x,grips[0].y,30)
-            find(By.textStartsWith("1/2 ·")); shot("order");click("暂存");surface();menu();click("分享、导出与打印");click("保存并输出");click("已保存编辑副本");click("导出已保存编辑副本")
+            find(By.textStartsWith("1/2 ·")); shot("order");click("暂存");surface();menu();click("分享、导出与打印");click("保存并输出");click("导出已保存编辑副本")
             val pkg=find(By.pkg(Pattern.compile(".*\\.documentsui")).depth(0)).applicationPackage
             if (entry(base) == null) {
                 if (entry("Download") != null) openEntry("Download") else {
@@ -155,7 +163,12 @@ class StageRegistrationUi {
                 }
                 SystemClock.sleep(150)
             }
-            find(By.textStartsWith("已导出已保存编辑副本"));click("原件");click("分享原件"); if (device.wait(Until.hasObject(By.text("Stage PDF QA")),3000)) click("Stage PDF QA")
+            find(By.textStartsWith("已导出已保存编辑副本"));click("原件");click("分享原件")
+            if (!device.wait(Until.hasObject(By.text("Stage PDF QA")), 3000)) {
+                val x = device.displayWidth / 2
+                device.swipe(x, device.displayHeight * 8 / 10, x, device.displayHeight / 10, 28)
+            }
+            click("Stage PDF QA")
             device.waitForIdle();if(device.hasObject(By.text(Pattern.compile("Just once|仅此一次",Pattern.CASE_INSENSITIVE)))) choose("Just once","仅此一次")
         }
     }

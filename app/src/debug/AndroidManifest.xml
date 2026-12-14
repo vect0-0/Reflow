@@ -11,5 +11,9 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
+        <provider android:name=".FixtureProvider" android:authorities="${applicationId}.fixtures"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/fixture_paths"/>
+        </provider>
     </application>
 </manifest>

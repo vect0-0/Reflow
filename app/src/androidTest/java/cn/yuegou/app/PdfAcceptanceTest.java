@@ -49,22 +49,25 @@ public class PdfAcceptanceTest {
 
     private UiObject2 text(String label) { return get(By.text(label)); }
 
-    private void shelf() { text("打开 PDF"); device.waitForIdle(); }
+    private void shelf() { get(By.desc("添加资料")); device.waitForIdle(); }
 
     private void removePrompt() {
         // 仅操作夹具对应的菜单，不触碰书架中的其他文档。
-        text(FILE);
+        UiObject2 recent = device.findObject(By.desc("继续阅读：" + FILE));
+        if (recent != null) recent.longClick();
+        else {
         BySelector menu = By.desc("更多操作：" + FILE);
         UiObject2 match = get(menu);
         assertEquals("Ambiguous fixture menu", 1, device.findObjects(menu).size());
         match.click();
+        }
         text("从书架移除").click();
         get(By.textContains("《" + FILE + "》"));
         text("取消");
     }
 
     private void confirmRemoval() {
-        text("移除").click();
+        text("确认移除").click();
         shelf(); // 先等待确认框关闭，再检查书架内容。
         assertTrue("Fixture still on shelf", device.wait(Until.gone(By.text(FILE)), TIMEOUT));
     }
@@ -87,7 +90,7 @@ public class PdfAcceptanceTest {
 
     // The integrated reader starts immersive. A bounded tap on blank page space reveals chrome.
     private void readerPage(String label) {
-        assertTrue("Picker did not leave shelf", device.wait(Until.gone(By.text("打开 PDF")), TIMEOUT));
+        assertTrue("Picker did not leave shelf", device.wait(Until.gone(By.desc("添加资料")), TIMEOUT));
         device.waitForIdle();
         for (int i = 0; i < 4 && !device.hasObject(By.text("适合宽度")); i++) {
             UiObject2 education = device.findObject(By.pkg("com.android.systemui").text(Pattern.compile("Got it|知道了", Pattern.CASE_INSENSITIVE)));
@@ -130,9 +133,9 @@ public class PdfAcceptanceTest {
         text("取消").click();
         assertTrue("Removal dialog still present", device.wait(Until.gone(By.text("取消")), TIMEOUT));
         // Separate a progress persistence failure from a card/panel interaction failure.
-        get(By.textContains("第 12 / 15 页"));
-        text("继续阅读 ›").click();
-        assertTrue("Continue card did not enter the reader", device.wait(Until.gone(By.text("打开 PDF")), TIMEOUT));
+        get(By.textContains("12 / 15 页"));
+        get(By.desc("继续阅读：" + FILE)).click();
+        assertTrue("Continue card did not enter the reader", device.wait(Until.gone(By.desc("添加资料")), TIMEOUT));
         readerPage("12 / 15");
         text("适合宽度");
         backToShelf();
@@ -146,7 +149,7 @@ public class PdfAcceptanceTest {
     }
 
     private String openPicker() {
-        text("打开 PDF").click();
+        get(By.desc("添加资料")).click(); text("选取文件").click();
         // 从实际窗口识别系统选择器，避免依赖包可见性查询。
         return get(By.pkg(Pattern.compile(".*\\.documentsui")).depth(0)).getApplicationPackage();
     }
@@ -187,22 +190,25 @@ public class PdfAcceptanceTest {
     @Test public void wrongPasswordThenCancelDoesNotImport() {
         String locked = "reflow-acceptance-locked.pdf";
         selectFixture(locked);
-        text("输入 PDF 打开密码");
+        text("存到书架").click();
+        text("需要打开密码");
         get(By.clazz("android.widget.EditText")).setText("invalid-test-password");
-        text("打开").click();
-        text("密码不正确，请重试");
+        text("存到书架").click();
+        text("密码不正确");
         text("取消").click();
         shelf();
         assertFalse("Cancelled PDF must not appear on shelf", device.hasObject(By.text(locked)));
         // The next open must not reuse the rejected password or a stale request.
         selectFixture(locked);
-        text("输入 PDF 打开密码");
+        text("存到书架").click();
+        text("需要打开密码");
         text("取消").click();
         shelf();
     }
 
     @Test public void pickSearchLocateAndCancelExport() {
         selectFixture(FILE);
+        text("存到书架").click(); text("已存入书架"); text("打开").click();
         readerPage("1 / 15");
         text("搜索").click();
         get(By.clazz("android.widget.EditText")).setText("12");
@@ -227,6 +233,7 @@ public class PdfAcceptanceTest {
 
     @Test public void selectFixtureInSystemPicker() {
         selectFixture(FILE);
+        text("存到书架").click(); text("已存入书架"); text("打开").click();
         readerPage("1 / 15");
         backToShelf();
         removePrompt();

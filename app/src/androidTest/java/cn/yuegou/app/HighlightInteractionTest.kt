@@ -98,7 +98,7 @@ class HighlightInteractionTest {
         } } }
         val id by lazy { await("Not imported: $name") { library.list().singleOrNull { it.name == name }?.id } }
         fun intent(): Intent {
-            val uri = FileProvider.getUriForFile(app,"${app.packageName}.originals",source,name)
+            val uri = FileProvider.getUriForFile(app,"${app.packageName}.fixtures",source,name)
             return Intent(Intent.ACTION_VIEW).setClass(app,MainActivity::class.java).setDataAndType(uri,"application/pdf")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
@@ -115,7 +115,7 @@ class HighlightInteractionTest {
 
     private fun stageColor(reader: ActivityScenario<MainActivity>, r: ContentRect, color: String) {
         touch(reader,r,true)
-        click("高亮")
+        click("PDF 高亮")
         touch(reader,r)
         description("更改标记颜色").click()
         description("$color，").click()
@@ -136,18 +136,18 @@ class HighlightInteractionTest {
             stageColor(reader,a,"草绿")
             stageColor(reader,b,"天蓝")
             assertEquals(emptyList<TextAnnotation>(), db(f.id))
-            chrome(reader); click("保存")
+            chrome(reader); click("保存副本")
             val both = rows(f.id,"Expected both independent highlights after save") { it.size == 2 }
             val target = both.single { it.quote.contains("按") }; assertEquals(0x668BC34A,target.color)
             val other = both.single { it.quote.contains("跨") }; assertEquals(0x6642A5F5,other.color)
             touch(reader,a); description("更改标记颜色").click(); description("粉红，").click()
-            chrome(reader); assertEquals(both, db(f.id)); click("保存")
+            chrome(reader); assertEquals(both, db(f.id)); click("保存副本")
             val recolored = rows(f.id,"Expected only A recolored") { changes -> changes.any { it.id == target.id && it.color == 0x66F06292 } }
             val pink = recolored.single { it.id == target.id }
             assertEquals(target.copy(color=0x66F06292, updatedAt=pink.updatedAt), pink)
             assertEquals(other,recolored.single { it.id == other.id })
             // Long-press again rather than tap: this must identify the existing A, not add a new A.
-            touch(reader,a,true); click("取消高亮")
+            touch(reader,a,true); click("取消 PDF 高亮")
             assertEquals(recolored, db(f.id))
             device.pressBack(); click("继续阅读")
             assertTrue("Leave prompt did not close", device.wait(Until.gone(By.text("保存并离开")), timeout))
@@ -155,11 +155,11 @@ class HighlightInteractionTest {
             assertEquals(recolored, db(f.id))
             device.pressBack(); click("保存并离开")
             rows(f.id,"Save on exit must remove A and preserve B") { it == listOf(other) }
-            shown("继续阅读 ›")
+            description("继续阅读："); Unit
             other
         }
         ActivityScenario.launch(MainActivity::class.java).use { reopened ->
-            click("继续阅读 ›")
+            description("继续阅读：").click()
             touch(reopened,a); shown("适合宽度")
             touch(reopened,b); description("更改标记颜色").click(); description("天蓝，当前颜色")
             assertEquals(listOf(untouched),db(f.id))
@@ -178,7 +178,7 @@ class HighlightInteractionTest {
             val secondId = second.id
             chrome(reader); shown(second.name)
             stageColor(reader,second.rects.last(),"天蓝")
-            chrome(reader); click("保存")
+            chrome(reader); click("保存副本")
             rows(secondId,"Second document did not save its own mark") { it.size == 1 && it.single().quote.contains("跨") }
             assertTrue("Discarded first-document draft leaked",db(first.id).isEmpty())
         } }
@@ -188,7 +188,7 @@ class HighlightInteractionTest {
         val pref=app.getSharedPreferences("reader_ink",Context.MODE_PRIVATE)
         val original=pref.getString("author",null)
         try { f.launch().use { reader ->
-            val r=f.rects.first();touch(reader,r,true);click("高亮");touch(reader,r,true);click("写批注")
+            val r=f.rects.first();touch(reader,r,true);click("PDF 高亮");touch(reader,r,true);click("写 PDF 批注")
             val fields=By.clazz("android.widget.EditText")
             await("Need author and comment inputs") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Lin";it.last().text="Please review" }
             click("完成"); description("查看Lin的批注").click();shown("Please review")
@@ -198,15 +198,15 @@ class HighlightInteractionTest {
             click("更改署名")
             await("Need reply input") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Chen"; it.last().text="Confirmed" }
             click("回复");shown("Confirmed");click("关闭")
-            touch(reader,r,true);click("取消高亮");chrome(reader);click("保存")
+            touch(reader,r,true);click("取消 PDF 高亮");chrome(reader);click("保存副本")
             rows(f.id,"Discussion/reply were lost or highlight survived") { all -> all.size==2 && all.any { it.kind=="discussion" && it.author=="Lin" } && all.any { it.kind=="reply" && it.author=="Chen" && it.body=="Confirmed" } }
-            click("返回书架");click("继续阅读 ›");description("查看Lin的批注，1条回复").click(); shown("Please review");shown("Confirmed");shown("Chen")
+            click("返回书架");description("继续阅读：").click();description("查看Lin的批注，1条回复").click(); shown("Please review");shown("Confirmed");shown("Chen")
         } } finally {pref.edit().putString("author",original).commit()}
     }
 
     @Test fun backWithUnfinishedNotePreservesTextUntilDecision() = Fixture().use { f ->
         f.launch().use { reader ->
-            touch(reader,f.rects.first(),true); click("写批注")
+            touch(reader,f.rects.first(),true); click("写 PDF 批注")
             val note = "unfinished note"
             val field = By.clazz("android.widget.EditText")
             val editor = await("New-comment editor was not ready") { device.findObjects(field).lastOrNull() }
@@ -223,10 +223,10 @@ class HighlightInteractionTest {
             assertTrue(db(f.id).isEmpty())
             backFromEditor(); click("保存并离开")
             val saved = rows(f.id,"Save on exit lost unfinished note") { it.size == 1 && it.single().body == note }.single()
-            click("继续阅读 ›"); description("查看未署名的批注").click(); description("批注操作").click(); click("编辑")
+            description("继续阅读：").click(); description("查看${saved.author ?: "未署名"}的批注").click(); description("批注操作").click(); click("编辑")
             shown("编辑批注")
             requireNotNull(device.wait(Until.findObject(By.clazz("android.widget.EditText").text(note)), timeout)).text = "discard this revision"
-            click("取消"); click("放弃输入"); shown(note); click("关闭"); chrome(reader); click("返回书架"); shown("继续阅读 ›")
+            click("取消"); click("放弃输入"); shown(note); click("关闭"); chrome(reader); click("返回书架"); description("继续阅读："); Unit
             assertEquals(listOf(saved),db(f.id))
         }
     }

@@ -66,12 +66,18 @@ class LibraryTest {
         val pass = "read-pass".toCharArray()
         val book = library.importPdf(uri, pass)
         assertTrue(book.encrypted)
+        assertThrows(IllegalStateException::class.java) {
+            library.saveNote(PersonalNote(book.id, 1, 0, body = "不应持久化"))
+        }
+        assertTrue(library.notes().isEmpty())
         assertEquals(book, library.list().single())
         val local = library.file(book.id)
         assertArrayEquals(source.readBytes(), local.readBytes())
         assertFalse(assertThrows(PdfPasswordException::class.java) { library.reopen(book.id) }.wrongPassword)
         val reopened = library.reopen(book.id, pass)
-        assertTrue(reopened.opened > book.opened)
+        assertEquals(book.opened, reopened.opened)
+        library.markOpened(book.id)
+        assertTrue(library.list().single().opened > book.opened)
         android.graphics.pdf.PdfRenderer(library.openReader(local, pass)).use { renderer ->
             assertEquals(2, renderer.pageCount)
             renderer.openPage(1).use { page ->
@@ -201,7 +207,12 @@ class LibraryTest {
         assertEquals(2L, second.revision)
         assertArrayEquals(output.readBytes(), first.file.readBytes())
         assertArrayEquals(original.readBytes(), initial.file.readBytes())
+        val orphan = File(second.file.parentFile,"saved-1234567.pdf")
+        first.file.copyTo(orphan)
         assertEquals(1,library.reopen(book.id).pages)
+        assertFalse(orphan.exists())
+        assertTrue(first.file.isFile)
+        assertTrue(second.file.isFile)
         val abandoned = store.stage(book)
         library.remove(book.id)
         assertFalse(first.file.exists()); assertFalse(second.file.exists()); assertFalse(abandoned.exists())
@@ -276,15 +287,23 @@ class LibraryTest {
         val expectedId = MessageDigest.getInstance("SHA-256").digest(a.readBytes()).joinToString("") { "%02x".format(it) }
         assertEquals(expectedId, first.id); assertEquals("manual",first.name); assertEquals(3,first.pages); assertEquals(1,first.page)
         library.progress(first.id, 2)
+        assertEquals(0L, first.opened)
+        library.markOpened(first.id)
         val second = import(b)
+        assertEquals(first.id, library.list().first().id)
+        library.markOpened(second.id)
         assertEquals(listOf(second.id, first.id), library.list().map { it.id })
         val same = import(alias); assertEquals(first.id,same.id); assertEquals(2,same.page); assertEquals(2,same.sources.size)
+        assertEquals(second.id, library.list().first().id)
+        library.markOpened(first.id)
         assertEquals(listOf(first.id, second.id), library.list().map { it.id })
         assertArrayEquals(alias.readBytes(), library.file(first.id).readBytes())
         a.delete(); alias.delete()
         val fresh = Library(app)
         assertEquals(2, fresh.reopen(first.id).page)
         fresh.reopen(second.id)
+        assertEquals(first.id, fresh.list().first().id)
+        fresh.markOpened(second.id)
         assertEquals(listOf(second.id, first.id), fresh.list().map { it.id })
         fresh.remove(second.id)
         assertTrue(b.isFile)
@@ -418,8 +437,12 @@ class LibraryTest {
     }
 
     @Test fun failedOpensLeaveOrderAndStorageUntouched() = runBlocking {
-        val first = import(pdf("first.pdf", 2))
-        var second = import(pdf("second.pdf", 1))
+        val a = import(pdf("first.pdf", 2))
+        val b = import(pdf("second.pdf", 1))
+        library.markOpened(a.id)
+        library.markOpened(b.id)
+        val (first, saved) = library.list().reversed()
+        var second = saved
         val cases = listOf(
             File(sources, "missing.pdf") to "来源",
             File(sources, "fake.pdf").apply { writeText("not a pdf") } to "不是有效",
@@ -443,5 +466,171 @@ class LibraryTest {
             assertTrue(e.message.orEmpty().contains("本地副本"))
         }
         assertEquals(listOf(second, first), library.list())
+    }
+
+    @Test fun newPageStateCommitsAtomicallyAndMissingRevisionOpensReadOnly() = runBlocking {
+        val book = import(pdf("start.pdf", 1))
+        val store = WorkingPdfStore(app)
+        val stage = store.stage(book)
+        pdf("changed.pdf", 2).copyTo(stage, overwrite = true)
+        val changed = store.publish(book, 0, stage, 2, emptyList(), listOf(1, null),
+            position = 2, addedBookmarks = setOf(2))
+        assertEquals(2, library.reopen(book.id).page)
+        assertEquals(listOf(2), ReadingMarks(app).bookmarks(book.id))
+        assertTrue(changed.file.delete())
+        val fallback = library.reopen(book.id)
+        assertTrue(fallback.readOnlyOriginal)
+        assertEquals(1, fallback.pages)
+        assertEquals(1, fallback.page)
+        assertThrows(IllegalStateException::class.java) { store.stage(fallback) }
+        val saved = library.list().single()
+        assertEquals(2, saved.page)
+        assertEquals(1L, saved.revision)
+        assertEquals(0L, saved.opened)
+    }
+
+    @Test fun failedRemovalRollsBackAndPostCommitCleanupRetries() = runBlocking {
+        val book = import(pdf("remove.pdf", 2))
+        val sql = LibraryCatalog.get(app).writableDatabase
+        sql.execSQL("CREATE TRIGGER cancel_remove BEFORE DELETE ON books BEGIN SELECT RAISE(ABORT,'test'); END")
+        try {
+            assertThrows(android.database.sqlite.SQLiteException::class.java) { library.remove(book.id) }
+            assertEquals(book, library.list().single())
+            assertTrue(library.file(book.id).isFile)
+        } finally { sql.execSQL("DROP TRIGGER cancel_remove") }
+        val dir = WorkingPdfStore(app).stage(book).parentFile!!
+        val nested = File(dir, "busy").also { it.mkdir() }
+        val blocker = File(nested, "block").apply { writeText("test") }
+        assertFalse(library.remove(book.id))
+        assertTrue(library.list().isEmpty())
+        assertTrue(blocker.delete())
+        assertTrue(Library(app).list().isEmpty())
+        assertFalse(dir.exists())
+    }
+
+    @Test fun upgradeV8IsAtomicAndDoesNotRekeyBooksOrCopyAnnotations() {
+        android.database.sqlite.SQLiteDatabase.create(null).use { db ->
+            db.setForeignKeyConstraintsEnabled(true)
+            db.execSQL("""CREATE TABLE books(id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,pages INTEGER,
+                opened INTEGER,encrypted INTEGER,opened_at INTEGER,revision INTEGER,working_asset TEXT,position INTEGER)""")
+            db.execSQL("CREATE TABLE book_sources(id TEXT PRIMARY KEY,book_id TEXT REFERENCES books(id),name TEXT,modified INTEGER,size INTEGER)")
+            db.execSQL("CREATE TABLE annotations(book_id TEXT REFERENCES books(id),id TEXT,body TEXT)")
+            db.execSQL("INSERT INTO books VALUES('old','研究',8,5,0,900,2,'saved-123.pdf',4)")
+            db.execSQL("INSERT INTO book_sources VALUES('source','old','alias.pdf',0,10)")
+            db.execSQL("INSERT INTO annotations VALUES('old','comment','旧讨论')")
+            val helper = LibraryCatalog.get(app)
+            assertThrows(IOException::class.java) {
+                db.transaction {
+                    helper.onUpgrade(db, 8, 10)
+                    throw IOException("interrupted")
+                }
+            }
+            db.rawQuery("SELECT name FROM sqlite_master WHERE name='items'", null).use { assertFalse(it.moveToNext()) }
+            db.transaction { helper.onUpgrade(db, 8, 10) }
+            db.rawQuery("""SELECT item_id,b.revision,b.working_asset,b.position,b.opened,b.opened_at,i.title,s.name,a.body
+                FROM items i JOIN books b ON i.book_id=b.id JOIN book_sources s ON s.book_id=b.id JOIN annotations a ON a.book_id=b.id""",
+                null).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(listOf("old","2","saved-123.pdf","4","5","900","研究","alias.pdf","旧讨论"),
+                    (0..8).map { c.getString(it) })
+                assertFalse(c.moveToNext())
+            }
+            db.rawQuery("SELECT id FROM personal_notes", null).use { assertFalse(it.moveToNext()) }
+            db.rawQuery("PRAGMA foreign_key_check", null).use { assertFalse(it.moveToNext()) }
+        }
+    }
+
+    @Test fun linkConflictRequiresConsentAndPreservesRecencyTopicsAndFavorites() = runBlocking {
+        val a = library.addTopic("论文")
+        val b = library.addTopic("项目")
+        try {
+            val link = library.addLink("https://example.org/paper?token=private", "参考", setOf(a.id))
+            val source = Uri.fromFile(pdf("alias.pdf", 3))
+            val book = library.collect(source, topicIds = setOf(b.id))
+            assertEquals(0L, book.opened)
+            library.markOpened(book.id)
+            library.progress(book.id, 2)
+            DirectoryLibrary(app).setFavorite(link.id, true)
+            val before = library.list()
+            assertThrows(LinkConflictException::class.java) {
+                runBlocking { library.collect(source, linkItemId = link.itemId) }
+            }
+            assertEquals(before, library.list())
+            val merged = library.collect(source, linkItemId = link.itemId, merge = true)
+            assertEquals(link.itemId, merged.itemId)
+            assertEquals(link.url, merged.url)
+            assertEquals(book.id, merged.id)
+            assertEquals(setOf(a.id, b.id), merged.topicIds)
+            assertEquals(2, merged.page)
+            assertEquals(before.first().opened, merged.opened)
+            assertEquals(merged, Library(app).list().single())
+            assertTrue(merged.id in DirectoryLibrary(app).favoriteIds())
+            library.addToTopics(setOf(merged.itemId), setOf(a.id), remove = true)
+            assertEquals(setOf(b.id), library.list().single().topicIds)
+            library.deleteTopic(b.id)
+            assertEquals(merged.copy(topicIds = emptySet()), library.list().single())
+        } finally {
+            library.deleteTopic(a.id)
+            library.deleteTopic(b.id)
+        }
+    }
+
+    @Test fun privateNotesRemainDistinctAndTrackPublicationOrLostPages() = runBlocking {
+        val book = import(pdf("before.pdf", 3))
+        val store = WorkingPdfStore(app)
+        val initial = library.saveNote(PersonalNote(book.id, 1, 0, "第一次", "相同", 5, 7))
+        val second = library.saveNote(PersonalNote(book.id, 1, 0, "同文第二次", "相同", 8, 10))
+        val highlight = library.saveNote(PersonalNote(book.id, 2, 0, quote = "相同", start = 4, end = 6, highlight = true))
+        val revised = library.saveNote(initial.copy(body = "更新"))
+        assertThrows(IllegalStateException::class.java) { library.saveNote(initial.copy(body = "过期")) }
+        assertThrows(IllegalStateException::class.java) { library.deleteNote(initial) }
+        assertEquals(3, library.notes().size)
+        val stage = store.stage(book)
+        pdf("moved.pdf", 2).copyTo(stage, overwrite = true)
+        store.publish(book,0,stage,2,emptyList(),listOf(3,1))
+        val notes = Library(app).notes(book.id).associateBy { it.id }
+        assertEquals(2, notes.getValue(revised.id).page)
+        assertEquals("更新", notes.getValue(revised.id).body)
+        assertEquals(8, notes.getValue(second.id).start)
+        assertEquals(1L, notes.getValue(second.id).revision)
+        assertNull(notes.getValue(highlight.id).page)
+        assertTrue(AnnotationStore(app).page(book.id, 2).isEmpty())
+        assertThrows(IllegalStateException::class.java) { library.saveNote(revised.copy(body = "旧版本")) }
+        library.deleteNote(notes.getValue(second.id))
+        assertEquals(2, library.notes().size)
+        library.remove(book.id)
+        assertTrue(library.notes().isEmpty())
+    }
+
+    @Test fun textCollectionPreservesOriginalEncodingAndExactPosition() = runBlocking {
+        val source = "# 题名\r\n\t甲乙甲乙\r\n"
+        val bytes = source.toByteArray(charset("GB18030"))
+        val file = File(sources, "README.md").apply { writeBytes(bytes) }
+        val uri = Uri.fromFile(file)
+        val link = library.addLink("https://example.org/project")
+        val book = library.collect(uri,linkItemId = link.itemId)
+        assertEquals(link.itemId, book.itemId)
+        assertEquals(BookFormat.MARKDOWN, book.format)
+        assertEquals("GB18030", book.encoding)
+        assertArrayEquals(bytes,library.file(book.id).readBytes())
+        assertEquals(source.replace("\r\n","\n"), library.text(book))
+        library.progress(book.id,2,3)
+        val note = PersonalNote(book.id,2,0,"思考","甲乙",3,5)
+        val sql = LibraryCatalog.get(app).writableDatabase
+        sql.execSQL("CREATE TRIGGER fail_note BEFORE INSERT ON personal_notes BEGIN SELECT RAISE(ABORT,'test'); END")
+        try {
+            assertThrows(android.database.sqlite.SQLiteException::class.java) { library.saveNote(note) }
+            assertTrue(library.notes().isEmpty())
+        } finally { sql.execSQL("DROP TRIGGER fail_note") }
+        val committed = library.saveNote(note)
+        assertEquals(committed, Library(app).notes().single())
+        val reopened = Library(app).reopen(book.id)
+        assertEquals(2,reopened.page)
+        assertEquals(3,reopened.offset)
+        assertEquals(0L,reopened.opened)
+        val alias = file.copyTo(File(sources,"another.txt"))
+        assertEquals(2, library.collect(Uri.fromFile(alias)).sources.size)
+        assertEquals(1, library.list().size)
+        assertArrayEquals(bytes,file.readBytes())
     }
 }

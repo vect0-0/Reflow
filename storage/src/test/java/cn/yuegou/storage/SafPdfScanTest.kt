@@ -17,15 +17,16 @@ class SafPdfScanTest {
             "sub" to listOf(dir("root", "cycle"), second, noExtension, first, dir("deep", "子目录"),
                 entry("virtual", "Virtual.pdf", "application/pdf", virtual = true)),
             "empty" to emptyList(),
-            "deep" to listOf(entry("file-c", "Third.pdf", "application/pdf")),
+            "deep" to listOf(entry("file-c", "Third.pdf", "application/pdf"),
+                entry("md", "README.MD", null), entry("bin", "file.zip", null)),
             "outside" to listOf(entry("ungranted", "Outside.pdf", "application/pdf")),
         )
         val queried = mutableListOf<String>()
         val folders=mutableListOf<String>()
         val found = findPdfs("root", {}, { folders.add(it) }) { id -> queried.add(id); children.getValue(id).asSequence() }
         assertEquals(listOf("root", "sub", "empty", "deep"), queried)
-        assertEquals(listOf("file-a", "file-b", "mime", "file-c"), found.map { it.entry.documentId })
-        assertEquals(listOf("", "文档", "文档", "文档/子目录"), found.map { it.folder })
+        assertEquals(listOf("file-a", "txt", "file-b", "mime", "file-c", "md"), found.map { it.entry.documentId })
+        assertEquals(listOf("", "", "文档", "文档", "文档/子目录", "文档/子目录"), found.map { it.folder })
         assertEquals(listOf("文档","空目录","文档/子目录"),folders)
         assertEquals(42L, found.first().entry.size)
     }

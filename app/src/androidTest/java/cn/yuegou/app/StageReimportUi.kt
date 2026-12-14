@@ -22,7 +22,7 @@ class StageReimportUi {
         assumeTrue(name != null && name.matches(Regex("stage-[a-zA-Z0-9_-]+\\.pdf")))
         val inst = InstrumentationRegistry.getInstrumentation(); val ctx = inst.targetContext
         val dev = UiDevice.getInstance(inst); val file = File(ctx.cacheDir,"finished-outputs/$name")
-        val uri = FileProvider.getUriForFile(ctx,"${ctx.packageName}.originals",file)
+        val uri = FileProvider.getUriForFile(ctx,"${ctx.packageName}.fixtures",file)
         val intent = Intent(Intent.ACTION_VIEW).setClass(ctx,MainActivity::class.java).setDataAndType(uri,"application/pdf").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         fun click(label:String) = requireNotNull(dev.wait(Until.findObject(By.text(label)),10000)) { "Missing $label" }.click()
         repeat(2) {
@@ -40,17 +40,18 @@ class StageReimportUi {
                         if (entries.isNotEmpty()) seen += value
                     }
                     if (seen.containsAll(labels)) break
-                    val list = dev.findObject(By.scrollable(true)) ?: break
-                    if (!list.scroll(androidx.test.uiautomator.Direction.DOWN, .65f)) {
-                        // The final partial scroll may reveal the last item.
-                        for (value in labels) if (dev.hasObject(By.text(value))) seen += value
-                        break
-                    }
+                    // The underlying reader also exposes scrollable toolbars on API 36.
+                    val top = dev.findObject(By.text("6 条批注 · 分布在 2 页")).visibleBounds.bottom
+                    val bottom = dev.findObject(By.text("关闭")).visibleBounds.top
+                    val x = dev.displayWidth / 2
+                    dev.swipe(x, bottom - (bottom - top) / 6, x, top + (bottom - top) / 3, 32)
+                    dev.waitForIdle()
                 }
                 assertEquals(labels.toSet(), seen)
                 click("关闭")
-                if (!dev.hasObject(By.text("返回书架"))) dev.click(dev.displayWidth / 4,dev.displayHeight / 2)
-                click("返回书架")
+                assertTrue(dev.wait(Until.gone(By.text("关闭")), 5000))
+                dev.pressBack()
+                assertTrue(dev.wait(Until.hasObject(By.desc("添加资料")), 10000))
             }
         }
     }

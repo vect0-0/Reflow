@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ContentCoordinatesTest {
+    @Test fun repeatedAmountsPreserveOffsetsButOfferSeparateContext() {
+        val page = ContentPage(1, "订金 275 元" + " ".repeat(32) + "尾款 275 元", emptyList(), emptyList())
+        val result = searchPages(listOf(page), "275", {}) { p, _ -> p }
+        assertEquals(listOf(3, 43), result.hits.map { it.start })
+        assertEquals(listOf("275", "275"), result.hits.map { it.text })
+        assertEquals(listOf("订金 275 元", "尾款 275 元"), result.snippets.map { it.trim() })
+    }
+
     @Test fun singleNativeQuadSpansPhraseEvenWithWhitespaceAtCenter() {
         val p = ContentPage(1,"A B A B",listOf(
             Glyph(0,1,ContentRect(.1f,.1f,.2f,.2f)), Glyph(2,3,ContentRect(.4f,.1f,.5f,.2f)),
