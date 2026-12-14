@@ -12,6 +12,7 @@ import kotlinx.coroutines.*
 @Composable
 internal fun ColumnScope.SearchTools(session: PdfContentSession,onLocate: (List<ContentSelection>, Int)->Unit) {
     var query by remember(session) { mutableStateOf("") }; var submitted by remember(session) { mutableStateOf("") }
+    var snippets by remember(session,submitted) { mutableStateOf(emptyList<String>()) }
     var hits by remember(session,submitted) { mutableStateOf(emptyList<ContentSelection>()) }
     var status by remember(session,submitted) { mutableStateOf("") }
     LaunchedEffect(session,submitted) {
@@ -19,6 +20,7 @@ internal fun ColumnScope.SearchTools(session: PdfContentSession,onLocate: (List<
         status="搜索中…"
         try {
             val result = session.search(submitted)
+            snippets = result.snippets
             hits = result.hits
             status = when {
                 hits.size == 100 -> "显示前 100 处"
@@ -30,5 +32,5 @@ internal fun ColumnScope.SearchTools(session: PdfContentSession,onLocate: (List<
     }
     OutlinedTextField(query,{query=it},label={Text("中文或其他文字")},singleLine=true)
     TextButton(onClick={submitted=query.trim()},enabled=query.isNotBlank()){Text("搜索全文")};Text(status)
-    LazyColumn(Modifier.weight(1f,false)) {items(hits.size){i -> val s=hits[i]; TextButton(onClick={onLocate(hits,i)}){Text("第 ${s.page} 页 · ${s.text}")}}}
+    LazyColumn(Modifier.weight(1f,false)) {items(hits.size){i -> val s=hits[i]; TextButton(onClick={onLocate(hits,i)}){Text("第 ${s.page} 页 · ${snippets.getOrNull(i) ?: s.text}")}}}
 }

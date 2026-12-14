@@ -61,8 +61,8 @@ private val strokeKinds = setOf("ink", "drawing", "signature")
 private val labels = mapOf("note" to "整页便签", "ink" to "批注笔迹", "text" to "文字", "check" to "勾号",
     "signature" to "手写签名", "drawing" to "绘图", "image" to "图片")
 
-private data class Source(val file: File, val name: String, val count: Int, val fields: List<FormFieldInfo>, val origin: Uri? = null)
-private data class Leaf(val source: Source, val number: Int, val turn: Int = 0) {
+internal data class Source(val file: File, val name: String, val count: Int, val fields: List<FormFieldInfo>, val origin: Uri? = null)
+internal data class Leaf(val source: Source, val number: Int, val turn: Int = 0) {
     val key get() = source.file to number
 }
 private typealias PageKey = Pair<File, Int>
@@ -126,7 +126,7 @@ internal fun <T> moveWorkshopSelection(pages: List<T>, by: Int, selected: (T) ->
 internal fun workshopPageMap(current: File, pages: List<Pair<File, Int>>): List<Int?> =
     pages.map { (source, ordinal) -> ordinal.takeIf { source == current } }
 
-private class WorkshopState {
+internal class WorkshopState {
     var leaves by mutableStateOf(emptyList<Leaf>())
     var active by mutableStateOf<PageKey?>(null)
     var selected by mutableStateOf(emptySet<PageKey>())
@@ -168,7 +168,22 @@ private class WorkshopState {
     fun snapshot() = WorkPlan(leaves.toList(), inserts.toList(), fields.toMap())
 }
 
-private data class WorkPlan(val pages: List<Leaf>, val inserts: List<Insert>, val fields: Map<Pair<File,String>,String>) {
+internal class WorkshopDraft(val current: File, directory: File) {
+    val temps = WorkshopTemps(directory)
+    var state = WorkshopState()
+    var staged: WorkPlan? = null
+    fun restore(page: Int) {
+        state = WorkshopState()
+        staged?.let { plan ->
+            state.leaves = plan.pages
+            state.inserts = plan.inserts
+            state.fields = plan.fields
+            state.open(plan.pages[page.coerceIn(1, plan.pages.size) - 1].key)
+        }
+    }
+}
+
+internal data class WorkPlan(val pages: List<Leaf>, val inserts: List<Insert>, val fields: Map<Pair<File,String>,String>) {
     fun changed(current: File) = inserts.isNotEmpty() || fields.isNotEmpty() ||
         pages.firstOrNull()?.let { first -> first.source.file != current || pages.size != first.source.count ||
             pages.withIndex().any { (index, p) -> p.source.file != current || p.turn != 0 || p.number != index + 1 } } == true
@@ -177,7 +192,7 @@ private data class WorkPlan(val pages: List<Leaf>, val inserts: List<Insert>, va
 
 /** The staging callback takes ownership of exactly one new private file. The current input stays owned by the reader. */
 @Composable
-internal fun WorkshopDialog(current: File, book: Book, page: Int, library: Library, dismiss: () -> Unit,
+internal fun WorkshopDialog(draft: WorkshopDraft, book: Book, page: Int, library: Library, dismiss: () -> Unit,
                    stage: (File, List<Int?>) -> Unit, showError: (String) -> Unit,
                     onLeaveAction: (LeaveGuard?) -> Unit) {
     if (book.encrypted) {
@@ -186,17 +201,18 @@ internal fun WorkshopDialog(current: File, book: Book, page: Int, library: Libra
         }, confirmButton = { TextButton(onClick = dismiss) { Text("关闭") } })
         return
     }
-    key(current, book.id) { WorkshopSession(current, book, page, library, dismiss, stage, showError, onLeaveAction) }
+    key(draft, book.id) { WorkshopSession(draft, book, page, library, dismiss, stage, showError, onLeaveAction) }
 }
 
 @Composable
-private fun WorkshopSession(current: File, book: Book, page: Int, library: Library, dismiss: () -> Unit,
+private fun WorkshopSession(session: WorkshopDraft, book: Book, page: Int, library: Library, dismiss: () -> Unit,
                             stage: (File, List<Int?>) -> Unit, showError: (String) -> Unit,
                     onLeaveAction: (LeaveGuard?) -> Unit) {
     val ctx = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope(); val state = remember { WorkshopState() }
-    val temps = remember { WorkshopTemps(ctx.cacheDir) }
-    DisposableEffect(temps) { onDispose { temps.close() } }
+    val scope = rememberCoroutineScope()
+    val current = session.current
+    val state = session.state
+    val temps = session.temps
     var confirmClose by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var exportGroups by remember { mutableStateOf<List<List<Leaf>>?>(null) }
@@ -213,6 +229,7 @@ private fun WorkshopSession(current: File, book: Book, page: Int, library: Libra
         state.job = job; job.start()
     }
     LaunchedEffect(current) {
+        if (state.leaves.isNotEmpty()) return@LaunchedEffect
         try {
             val source = withContext(Dispatchers.IO) { sourceInfo(ctx, current, book.name) }
             state.leaves = (1..source.count).map { Leaf(source, it) }
@@ -260,18 +277,20 @@ private fun WorkshopSession(current: File, book: Book, page: Int, library: Libra
         launchPicker { treePicker.launch(null) }
     }
     val plan = remember(state.leaves, state.inserts, state.fields) { state.snapshot() }
-    val changed = remember(current, plan) { plan.changed(current) }
+    fun changedFromStage(plan: WorkPlan) = session.staged?.let { it != plan } ?: plan.changed(current)
+    val changed = changedFromStage(plan)
     val busy = state.job != null
     fun applyDraft(after: () -> Unit) {
         if (state.pen != null) { if(state.strokes.isNotEmpty()) state.finishPen() else state.endPen() }
         val latest = state.snapshot()
         if (!latest.complete) { state.status="请先完成空白说明或删除该对象"; return }
-        if (!latest.changed(current)) { after(); return }
+        if (!changedFromStage(latest)) { after(); return }
         runTask {
             val draft = temps.io { check -> buildPdf(ctx, latest, latest.pages, temps, check) }
             val pageMap = latest.pages.map { if(it.source.file == current) it.number else null }
             temps.release(draft)
             try { stage(draft, pageMap) } catch(e: Throwable) { draft.delete(); throw e }
+            session.staged = latest
             dismiss(); after()
         }
     }
@@ -420,9 +439,9 @@ private fun WorkshopForms(state: WorkshopState, source: Source, enabled: Boolean
                 }
                 "choice" -> {
                     var expanded by remember(source.file, field.name) { mutableStateOf(false) }
-                    Box { OutlinedButton(enabled = enabled, onClick = { expanded = true }) { Text("$label：$value") }
+                    Box { OutlinedButton(enabled = enabled, onClick = { expanded = true }) { Text("$label：${field.labels.getOrNull(field.options.indexOf(value)) ?: value}") }
                         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                            field.options.forEach { option -> DropdownMenuItem(text = { Text(option) }, onClick = { set(option); expanded = false }) }
+                            field.options.forEachIndexed { i, option -> DropdownMenuItem(text = { Text(field.labels.getOrNull(i) ?: option) }, onClick = { set(option); expanded = false }) }
                         }
                     }
                 }
@@ -589,7 +608,7 @@ private fun drawInsert(c: AndroidCanvas, obj: Insert, w: Float, h: Float, select
 }
 
 /** Delay cleanup until a cancelled blocking PDF operation has actually unwound. */
-private class WorkshopTemps(private val directory: File) {
+internal class WorkshopTemps(private val directory: File) {
     private val files = mutableSetOf<File>()
     private var users = 0
     private var closed = false

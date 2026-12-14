@@ -94,7 +94,7 @@ class DirectoryLibrary(context: Context) {
         }
     }
 
-    /** 返回该根的 PDF 候选数（含隐藏）。失败或取消不提交部分索引。 */
+    /** 返回该根的 PDF、Markdown、TXT 候选数（含隐藏）。失败或取消不提交部分索引。 */
     suspend fun scan(uri: Uri): Int = withContext(Dispatchers.IO) {
         directoryChanges.withLock {
             if (!hasRoot(uri) || uri !in readableGrants()) throw IOException("请先授权此目录")

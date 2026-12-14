@@ -8,6 +8,8 @@ import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -37,56 +39,55 @@ import cn.yuegou.engine.*
 import cn.yuegou.storage.*
 import kotlinx.coroutines.*
 
-private data class Draft(val selection: ContentSelection, val id: String? = null, val body: String = "")
-
 @Composable
-internal fun Reader(book: Book, library: Library, password: CharArray?, registerLeaveGuard: (((() -> Unit) -> Unit)?) -> Unit = {}, back: () -> Unit) {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var workspace by remember(book.id) { mutableStateOf<PdfWorkspace?>(null) }
-    var error by remember(book.id) { mutableStateOf<String?>(null) }
-    LaunchedEffect(book.id) { try { workspace=PdfWorkspace.open(ctx,book) } catch(e:CancellationException){throw e} catch(e:Exception){error=e.localizedMessage ?: "打开工作版本失败"} }
-    val work=workspace
-    DisposableEffect(work) { onDispose { work?.close() } }
-    if (work != null) WorkingReader(work, library, password, registerLeaveGuard, back)
+internal fun Reader(book: Book, library: Library, password: CharArray?, registerLeaveGuard: (((() -> Unit) -> Unit)?) -> Unit = {}, reference: PersonalNote? = null, back: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val state = viewModel(key = book.id) { PdfReadingState(library, book, reference) }
+    LaunchedEffect(state) { state.open(context) }
+    val work = state.workspace
+    val error = state.error
+    if (work != null) WorkingReader(state, work, library, password, registerLeaveGuard, back)
     else if(error!=null) AlertDialog(onDismissRequest=back,text={Text(error.orEmpty())},confirmButton={TextButton(onClick=back){Text("返回书架")}})
     else CircularProgressIndicator()
 }
 
 @Composable
-private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharArray?, registerLeaveGuard: (LeaveGuard?) -> Unit, back: () -> Unit) {
-    val book = work.source.copy(pages=work.pages)
+private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: Library, password: CharArray?, registerLeaveGuard: (LeaveGuard?) -> Unit, back: () -> Unit) {
+    val book = work.source.copy(pages=work.pages, revision=work.saved.revision)
     val ctx = LocalContext.current
+    val leaveCancelled = LocalLeaveCancelled.current
+    var reference by state.reference
+    var editor by state.editor
+    var searchOrigin by state.searchOrigin
     val scope = rememberCoroutineScope()
-    val ui = remember(book.id) { ReaderUi() }; val chrome by ui.flow.collectAsState()
+    val ui = state.ui; val chrome by ui.flow.collectAsState()
     val file = work.file
-    var paper by remember(file) { mutableStateOf<java.io.File?>(null) }
+    var paper by remember(file) { mutableStateOf<java.io.File?>(file.takeIf { book.pages > 64 && !book.encrypted }) }
     val session = remember(file,password) { PdfContentSession(ctx,file,password?.concatToString().orEmpty()) }
     DisposableEffect(session) { onDispose { session.close() } }
     val marks = remember(ctx) { ReadingMarks(ctx) }
-    var delivery by remember { mutableStateOf<java.io.File?>(null) }
     var workshopLeave by remember { mutableStateOf<LeaveGuard?>(null) }
-    var workshopInput by remember { mutableStateOf<java.io.File?>(null) }
+    var workshopInput by state.workshopInput
     var afterLeave by remember { mutableStateOf<(() -> Unit)?>(null) }
     var leaveWhileSaving by remember { mutableStateOf<(() -> Unit)?>(null) }
     var confirmCancelInput by remember { mutableStateOf(false) }
-    var input by remember { mutableStateOf("") }
-    var threadId by remember(book.id) { mutableStateOf<String?>(null) }
+    var input by state.input
+    var threadId by state.threadId
     var threadCandidates by remember { mutableStateOf<List<String>?>(null) }
-    var replyText by remember(threadId) { mutableStateOf("") }
-    var editMessage by remember { mutableStateOf<NativeMark?>(null) }
-    var editValue by remember { mutableStateOf("") }
+    var replyText by state.replyText
+    var editMessage by state.editMessage
+    var editValue by state.editValue
     val history = remember { PdfPageNavigation() }
-    var page by rememberSaveable { mutableIntStateOf(book.page) }; var returnPage by remember { mutableStateOf<Int?>(null) }
-    var pdf by remember { mutableStateOf<PdfView?>(null) }; var crop by remember { mutableStateOf(PdfRegion.FULL) }
+    var page by state.page; var returnPage by remember { mutableStateOf<Int?>(null) }
+    var pdf by remember { mutableStateOf<PdfView?>(null) }; var crop by state.crop
     var bookmarks by remember { mutableStateOf(emptyList<Int>()) }; var revision by remember { mutableIntStateOf(0) }
-    var status by remember { mutableStateOf<String?>(null) }; var tool by remember { mutableStateOf("") }; var menu by remember { mutableStateOf(false) }
+    var status by state.status; var tool by state.tool; var menu by remember { mutableStateOf(false) }
     var url by remember { mutableStateOf<String?>(null) }; var permissions by remember { mutableStateOf<ContentPermissions?>(null) }
-    var parsed by remember { mutableStateOf<ContentPage?>(null) }; var selected by remember { mutableStateOf<ContentSelection?>(null) }
-    var preview by remember { mutableStateOf<ContentSelection?>(null) }; var draft by remember { mutableStateOf<Draft?>(null) }; var saving by remember { mutableStateOf(false) }
-    var editorViewport by remember { mutableStateOf<ReaderViewport?>(null) }; var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var parsed by state.parsed; var selected by state.selected
+    var preview by remember { mutableStateOf<ContentSelection?>(null) }; var draft by state.draft; var saving by state.saving
+    var editorViewport by state.editorViewport; var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var bounds by remember { mutableStateOf<RectF?>(null) }; var interaction by remember { mutableStateOf<Job?>(null) }
-    var activeMark by remember { mutableStateOf<NativeMark?>(null) }
+    var activeMark by state.activeMark
     var palette by remember { mutableStateOf(false) }
     val prefs = remember { ctx.getSharedPreferences("reader_ink", Context.MODE_PRIVATE) }
     var authorName by remember { mutableStateOf(prefs.getString("author", "").orEmpty()) }
@@ -94,6 +95,34 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
     var recent by remember { mutableIntStateOf(prefs.getInt("recent",InkColors.common.first().second)) }
     val snack = remember { SnackbarHostState() }
     var loading by remember { mutableStateOf(false) }
+    val canEditPdf = !book.readOnlyOriginal && !book.encrypted && reference == null &&
+        !saving && permissions?.annotate == true && permissions?.extract == true
+    val canNote = !book.readOnlyOriginal && !book.encrypted && work.preview == null && !saving
+    var refreshNotes by remember { mutableIntStateOf(0) }
+    val personal by produceState(emptyList<PersonalNote>(), file, refreshNotes) {
+        value = emptyList()
+        if (!book.encrypted && !book.readOnlyOriginal && work.preview == null) try {
+            value = withContext(Dispatchers.IO) { library.notes(book.id).filter { it.highlight && it.revision == book.revision } }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { status = "无法读取本书高亮" }
+    }
+    val personalMarks by produceState(emptyList<PdfMark>(), personal, page, session, permissions) {
+        value = emptyList()
+        if (permissions?.extract == true && personal.isNotEmpty() && !book.encrypted && work.preview == null) {
+            val pages = personal.filter { (it.page ?: 0) in (page - 1)..(page + 2) }.groupBy { it.page }
+            value = buildList {
+                for ((index, notes) in pages) {
+                    if (index == null) continue
+                    val content = try { session.page(index) }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { continue }
+                    for (note in notes) for (r in note.selection(content)?.bands.orEmpty()) {
+                        add(PdfMark(index,PdfRegion(r.left,r.top,r.right,r.bottom),0x66ffc94a))
+                    }
+                }
+            }
+        }
+    }
     val annotations = if (!book.encrypted || permissions?.extract == true) work.visible() else emptyList()
     var searchHits by remember(file) { mutableStateOf(emptyList<ContentSelection>()) }
     var searchIndex by remember(file) { mutableIntStateOf(-1) }
@@ -153,21 +182,84 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
             if (end.y > top.y) v.restoreViewport(anchor.copy(page=selection.page,y=(y - v.height * .4f/(end.y-top.y)).coerceIn(crop.top,crop.bottom)))
         }
     }
+    fun reveal(page: Int, hit: ContentSelection?) {
+        if (hit?.rects?.any { it.left<crop.left || it.right>crop.right || it.top<crop.top || it.bottom>crop.bottom } == true) {
+            crop = PdfRegion.FULL
+            pdf?.setCrop(crop)
+        }
+        pdf?.reveal(page, hit?.rects?.firstOrNull())
+        preview = hit
+    }
+    fun endSearch() {
+        preview = null
+        searchHits = emptyList()
+        searchOrigin?.let { (region, view) ->
+            crop = region; pdf?.setCrop(region); pdf?.restoreViewport(view)
+        }
+        searchOrigin = null
+    }
+    fun closeReference() {
+        val origin = state.referenceOrigin
+        if (origin == null) { back(); return }
+        preview = null
+        crop = origin.first
+        pdf?.setCrop(crop)
+        pdf?.restoreViewport(origin.second)
+        state.referenceOrigin = null
+        reference = null
+    }
+    var firstPaint by remember(file) { mutableStateOf(false) }
+    LaunchedEffect(firstPaint, reference, permissions, file) {
+        val note = reference ?: return@LaunchedEffect
+        if (!firstPaint || permissions == null) return@LaunchedEffect
+        val target = note.page
+        if (!canNote || target == null || target !in 1..book.pages || note.revision != book.revision || note.bookId != book.id) {
+            status = "原文位置已失效，笔记仍保留"
+            return@LaunchedEffect
+        }
+        try {
+            val hit = if (note.start != null && permissions?.extract == true) note.selection(session.page(target)) else null
+            if (note.start != null && hit == null) status = "无法精确定位引文，已转到原页"
+            reveal(target,hit)
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { status = "无法定位原文"; pdf?.jump(target) }
+    }
+    fun newNote(s: ContentSelection? = null) = PersonalNote(book.id, s?.page ?: page, work.saved.revision,
+        quote = s?.text.orEmpty(), start = s?.start, end = s?.end)
+    fun highlight(s: ContentSelection) {
+        if (!canNote || permissions?.extract != true) return
+        val note = newNote(s).copy(highlight=true)
+        clear()
+        state.viewModelScope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { library.saveNote(note) }
+                refreshNotes++
+                if (snack.showSnackbar("高亮已存本机","撤销",duration=SnackbarDuration.Short)==SnackbarResult.ActionPerformed) {
+                    withContext(Dispatchers.IO) { library.deleteNote(saved) }
+                    refreshNotes++
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { status = "高亮更新失败，请重试" }
+        }
+    }
     fun jump(to: Int) { if(draft!=null || saving) return; clear(); preview = null; history.jump(page,to,book.pages)?.let { pdf?.jump(it); returnPage = history.returnPage } }
     fun locateSearch(index: Int) {
         val hit=searchHits.getOrNull(index) ?: return
-        crop=PdfRegion.FULL; pdf?.setCrop(crop); pdf?.fitPage(); jump(hit.page); preview=hit; searchIndex=index
+        if (searchOrigin == null) searchOrigin = pdf?.captureViewport()?.let { crop to it }
+        clear(); reveal(hit.page,hit); searchIndex=index
     }
-    LaunchedEffect(book.id,revision) { try { bookmarks = marks.bookmarks(book.id) } catch(e: CancellationException){throw e} catch(_:Exception){ status = "无法读取书签" } }
+    LaunchedEffect(book.id,revision,work.saved) { try { bookmarks = if (book.readOnlyOriginal) emptyList() else marks.bookmarks(book.id) } catch(e: CancellationException){throw e} catch(_:Exception){ status = "无法读取书签" } }
     LaunchedEffect(session) {
-        parsed=null; preview=null; selected=null; work.loaded(emptyList())
+        preview=null
         try {
-            val policy=session.permissions(); permissions=policy
+            val policy=session.permissions()
+            permissions=if (book.readOnlyOriginal) policy.copy(annotate=false) else policy
             val tmp = work.newPaper()
             val (readMarks,displayFile) = withContext(Dispatchers.IO) {
                 val job = currentCoroutineContext()
                 PdfAnnotations.reviewPaper(ctx,file,password?.concatToString().orEmpty(),tmp) { job.ensureActive() }
             }
+            if (displayFile != paper && paper != null) state.viewport=pdf?.captureViewport()
             work.loaded(readMarks); paper=displayFile
         } catch(e:CancellationException){throw e} catch(e:Exception){paper=file;status="无法读取批注：${e.localizedMessage}"}
     }
@@ -185,7 +277,9 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
         val whole = mark?.anchor(content)
         activeMark = mark?.takeIf { whole!=null && permissions?.annotate==true && work.editable(it) }
         ambiguous = hits.size>1
-        selected=if(snap && whole!=null) whole else s
+        selected = (if (snap && whole!=null && whole.rects.all {
+            it.left < crop.right && it.right > crop.left && it.top < crop.bottom && it.bottom > crop.top
+        }) whole else s)
         pdf?.setSelection(content,selected);bounds=pdf?.selectionBounds()
     }
     fun interact(p:Int,x:Float,y:Float,long:Boolean) {
@@ -196,7 +290,7 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
         clear(); preview = null
         loading = long && parsed?.page != p
         interaction = scope.launch { try {
-            val perm = permissions ?: session.permissions().also { permissions = it }
+            val perm = permissions ?: session.permissions().let { if (book.readOnlyOriginal) it.copy(annotate=false) else it }.also { permissions = it }
             val content = parsed?.takeIf { it.page == p } ?: session.page(p).also { parsed = it }
             if(long) {
                 loading = false
@@ -212,7 +306,7 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
                 when {
                     hits.size>1 -> {threadCandidates=hits.map { it.id };tool="marks"}
                     mark?.isThread()==true -> { openThread(mark.id) }
-                    mark!=null && mark.anchor(content)!=null && perm.annotate && work.editable(mark) -> {resolve(content,mark.anchor(content),true,mark);ui.motion()}
+                    mark!=null && mark.anchor(content)!=null && perm.annotate && work.editable(mark) -> {resolve(content,pdf?.selectAtTouch(content,x,y),true,mark);ui.motion()}
                     mark!=null -> status=mark.body ?: if(mark.kind=="ink") "手绘笔迹" else "高亮"
                     link is ContentTarget.Page -> jump(link.page)
                     link is ContentTarget.Web -> url = link.url
@@ -222,7 +316,7 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
         } catch(e:CancellationException){throw e} catch(_:Exception){ loading = false; if(long) status="无法读取本页文字" else ui.tap() } }
     }
     fun stage(s: ContentSelection, body: String?, mark: NativeMark? = null, color: Int? = null) {
-        if (saving || permissions?.annotate != true || permissions?.extract != true) return
+        if (!canEditPdf) return
         val created=when {
             body!=null -> work.discuss(s,body,byline())
             mark!=null -> { work.update(mark,mark.copy(color=color ?: recent)); null }
@@ -238,7 +332,12 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
     }
     fun finishInput(): Boolean {
         val root=work.visible().find { it.id==threadId }
-        if(replyText.isNotBlank() && root!=null && permissions?.annotate==true && permissions?.extract==true) {
+        if (inputDirty && (!canEditPdf || (replyText.isNotBlank() && root == null) ||
+            editMessage?.let { !work.editable(it) } == true)) {
+            status = "批注暂不可写，已保留输入，请稍后重试"
+            return false
+        }
+        if(replyText.isNotBlank() && root!=null && canEditPdf) {
             work.reply(root,replyText.trim(),byline()); replyText=""
         }
         editMessage?.let { m ->
@@ -252,28 +351,31 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
         return true
     }
     fun save(then: (() -> Unit)? = null) {
-        if(saving || !finishInput()) return
+        if(saving || !finishInput()) { leaveCancelled(); return }
         snack.currentSnackbarData?.dismiss()
         if(!work.dirty && !work.needsLocalEmbedding) { then?.invoke(); return }
         interaction?.cancel()
         saving=true
-        scope.launch {
+        state.viewModelScope.launch {
             try {
-                work.save(); revision++; clear()
+                state.flush(); work.save(if (reference == null && searchOrigin == null) page else null); revision++; clear()
                 val destination = leaveWhileSaving ?: then
                 leaveWhileSaving=null; destination?.invoke()
                 if(destination==null) Toast.makeText(ctx,"已保存到阅构，源 PDF 未修改",Toast.LENGTH_SHORT).show()
-            } catch(e:CancellationException){throw e} catch(e:Exception){status="保存失败，修改仍保留：${e.localizedMessage}"} finally { saving=false; leaveWhileSaving=null }
+            } catch(e:CancellationException){throw e} catch(e:Exception){leaveCancelled();status="保存失败，修改仍保留：${e.localizedMessage}"} finally { saving=false; leaveWhileSaving=null }
         }
     }
     fun requestLeave(next: () -> Unit) {
         if(saving) { leaveWhileSaving=next; return }
-        if(workshopLeave != null || work.dirty || inputDirty) afterLeave=next else next()
+        val leave: () -> Unit = { scope.launch { state.flush(); next() }; Unit }
+        if(workshopLeave != null || work.dirty || inputDirty) afterLeave=leave else leave()
     }
     val guard by rememberUpdatedState<(() -> Unit) -> Unit> { requestLeave(it) }
     DisposableEffect(registerLeaveGuard) { registerLeaveGuard { next -> guard(next) }; onDispose { registerLeaveGuard(null) } }
     BackHandler { if (!saving) when {
         tool=="thread" -> closeThread()
+        tool.isEmpty() && draft==null && selected==null && searchOrigin!=null -> endSearch()
+        tool.isEmpty() && draft==null && selected==null && reference!=null -> closeReference()
         tool.isEmpty() && located!=null && draft==null && selected==null -> returnToReading()
         draft != null && !inputDirty -> clear()
         draft == null && selected != null -> clear()
@@ -294,17 +396,17 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         val discussionWidth = (maxWidth*.42f).coerceIn(320.dp,400.dp)
-        val nav: @Composable () -> Unit = { ReaderPages(book,file,library,page,work.previous.mapIndexedNotNull { index, old -> (index+1).takeIf { old in bookmarks } },password,session,{ tool="page" },ui::close,{ jump(it); ui.picked(wide) },{
+        val nav: @Composable () -> Unit = { ReaderPages(book,file,library,page,work.previous.mapIndexedNotNull { index, old -> (index+1).takeIf { old in bookmarks || index+1 in work.stagedBookmarks } },password,session,{ tool="page" },ui::close,{ jump(it); ui.picked(wide) },{
             val current = work.previous.getOrNull(page-1)
-            if(current==null) status="请先保存新增页面，再添加书签" else scope.launch { try { marks.setBookmark(book.id,current,current !in bookmarks); revision++ } catch(e:CancellationException){throw e} catch(_:Exception){status="书签保存失败"} }
+            if (book.readOnlyOriginal) status="当前仅可阅读原件" else if(current==null) work.toggleStagedBookmark(page) else scope.launch { try { marks.setBookmark(book.id,current,current !in bookmarks); revision++ } catch(e:CancellationException){throw e} catch(_:Exception){status="书签保存失败"} }
         }, { url = it }) }
         val discussion: @Composable () -> Unit = {
             annotations.find { it.id==threadId }?.let { root ->
             val quoted by produceState(root.quote,root.id,file) {
                 if(value==null && root.kind=="discussion" && permissions?.extract==true) try {value=root.anchor(session.page(root.page))?.text} catch(e:CancellationException){throw e}catch(_:Exception){}
             }
-            DiscussionSheet(root,threadReplies(root,annotations),quoted,root.kind in setOf("discussion","note") && permissions?.annotate==true && permissions?.extract==true && !saving,
-                {permissions?.annotate==true && !saving && work.editable(it)}, replyText,{replyText=it},authorName,{authorName=it.take(40)},
+            DiscussionSheet(root,threadReplies(root,annotations),quoted,root.kind in setOf("discussion","note") && canEditPdf && !root.locked,
+                {canEditPdf && work.editable(it)}, replyText,{replyText=it},authorName,{authorName=it.take(40)},
                 { if(replyText.isNotBlank()){work.reply(root,replyText.trim(),byline());replyText=""} },
                 { m -> editMessage=m;editValue=m.body.orEmpty() },
                 { m -> work.update(m,null);if(m.id==root.id){replyText="";threadId=null;tool=""} },
@@ -317,16 +419,33 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 if((chrome.bars || draft!=null) && tool!="thread") Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     TextButton(onClick={requestLeave(back)}){Text("返回书架")}; Text(book.name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.titleMedium)
-                    if(dirty || inputDirty) TextButton(enabled=!saving,onClick={save()}){Text("保存")}
+                    if(dirty || inputDirty) TextButton(enabled=!saving,onClick={save()}){Text("保存副本")}
                     TextButton(enabled=draft==null,onClick={tool="search"}){Text("搜索")}
+                }
+                if (reference != null) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment=Alignment.CenterVertically) {
+                    TextButton(onClick=::closeReference) { Text("返回") }
+                    Text("临时查阅 · 续读仍在第 ${state.resumePage} 页", style=MaterialTheme.typography.bodySmall)
+                    TextButton(enabled=firstPaint && !book.readOnlyOriginal, onClick={
+                        state.referenceOrigin=null; searchOrigin=null; reference=null; preview=null
+                        state.progress()
+                    }) { Text("从这里继续读") }
+                }
+                if (dirty && draft==null && !chrome.bars) Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically) {
+                    Text("副本有未保存修改", Modifier.weight(1f), style=MaterialTheme.typography.bodySmall)
+                    TextButton(enabled=!saving,onClick={save()}) { Text("保存副本") }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal=8.dp,vertical=6.dp)) {
                     paper?.let { displayFile -> key(displayFile) { AndroidView(factory={ context -> PdfView(context).also { v ->
                         pdf=v
                         val opener:(()->ParcelFileDescriptor)? = if(book.encrypted) ({library.openReader(file,password)}) else null
-                        v.open(displayFile,page,opener){ p -> page=p; work.previous.getOrNull(p-1)?.let { library.progress(book.id,it) } }
-                    } },modifier=Modifier.fillMaxSize().onSizeChanged {viewportSize=it}.semantics { contentDescription="PDF 原页，点按显示阅读工具，长按选择文字" },onRelease={ it.dispose() },update={ v ->
-                        appearance.applyTo(v); v.setCrop(crop); v.setMarks(overlay+focusBands); v.setInk(annotations.filter { it.kind=="ink" }); v.setSelection(parsed,selected)
+                        v.isFocusable = true
+                        v.isClickable = true
+                        v.onFirstPaint = { state.painted = true; firstPaint = true; state.progress() }
+                        v.onShowTools = { if (draft == null && !saving) ui.tap() }
+                        v.open(displayFile,page,opener){ p -> page=p; state.progress() }
+                        state.viewport?.let(v::restoreViewport)
+                    } },modifier=Modifier.fillMaxSize().onSizeChanged {viewportSize=it}.semantics { contentDescription="PDF 原页，点按显示阅读工具，长按选择文字" },onRelease={ it.captureViewport()?.let { anchor -> state.viewport = anchor }; it.dispose() },update={ v ->
+                        appearance.applyTo(v); v.setCrop(crop); v.setMarks(overlay+focusBands+personalMarks); v.setInk(annotations.filter { it.kind=="ink" }); v.setSelection(parsed,selected)
                         v.onPageTap={p,x,y->interact(p,x,y,false)};v.onPageLongPress={p,x,y->interact(p,x,y,true)}
                         v.onSelectionChanged={ raw -> if(draft==null && !saving) { dragging=true;parsed?.let {resolve(it,raw,false)} } else v.setSelection(parsed,selected) }
                         v.setOnTouchListener { _,event ->
@@ -342,7 +461,7 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
                             ids.singleOrNull()?.let(::openThread) ?: run { tool="marks" }
                         }
                         if (!chrome.bars) Surface(Modifier.align(Alignment.BottomEnd),shape=MaterialTheme.shapes.medium) {
-                            TextButton(onClick={threadCandidates=null;tool="marks"}) { Text("全部批注") }
+                            TextButton(enabled=!saving,onClick={threadCandidates=null;tool="marks"}) { Text("全部批注") }
                         }
                         if(located!=null) Surface(Modifier.align(Alignment.BottomStart),shape=MaterialTheme.shapes.medium) {
                             TextButton(onClick=::returnToReading){Text("返回阅读位置")}
@@ -357,45 +476,61 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
                         };v?.viewTreeObserver?.addOnPreDrawListener(listener)
                         onDispose { if(v?.viewTreeObserver?.isAlive==true) v.viewTreeObserver.removeOnPreDrawListener(listener) }
                     }
-                    if(preview!=null && searchHits.getOrNull(searchIndex)==preview && draft==null) Surface(Modifier.align(Alignment.BottomCenter)) {
+                    if(searchOrigin!=null && draft==null) Surface(Modifier.align(Alignment.BottomCenter)) {
                         Row(verticalAlignment=Alignment.CenterVertically) {
                             TextButton(enabled=searchIndex>0,onClick={locateSearch(searchIndex-1)}){Text("上一处")}
                             Text("${searchIndex+1} / ${searchHits.size}")
                             TextButton(enabled=searchIndex+1<searchHits.size,onClick={locateSearch(searchIndex+1)}){Text("下一处")}
-                            TextButton(onClick={preview=null;searchHits=emptyList()}){Text("关闭")}
+                            TextButton(onClick=::endSearch){Text("关闭")}
                         }
                     }
+                    if (book.readOnlyOriginal) Text("已保存的修订不可用 · 仅读取原件", Modifier.align(Alignment.TopCenter))
                     if (loading) Surface(Modifier.align(Alignment.TopCenter), shape=MaterialTheme.shapes.medium) { Text("正在读取本页文字…",Modifier.padding(8.dp)) }
                     val s=selected; val area=bounds
                     if(s!=null && area!=null && draft==null) {
                         var h by remember { mutableIntStateOf(with(density){48.dp.roundToPx()}) }
                         Surface(Modifier.align(Alignment.TopCenter).offset { IntOffset(0,toolbarTop(area.top.toInt(),area.bottom.toInt(),pdf?.height ?: 0,h,with(density){16.dp.roundToPx()})) }.onSizeChanged {h=it.height},shape=MaterialTheme.shapes.large,shadowElevation=4.dp){
+                            Column {
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                if (canNote && permissions?.extract==true) {
+                                    TextButton(onClick={highlight(s)}){Text("高亮")}
+                                    TextButton(onClick={editor=newNote(s);clear()}){Text("记笔记")}
+                                }
+                                TextButton(enabled=permissions?.extract==true,onClick={ctx.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PDF",s.text));clear()}){Text("复制")}
+                            }
+                            if (reference == null && !book.encrypted && !book.readOnlyOriginal) Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 val mark = activeMark
                                 if (ambiguous && permissions?.annotate==true) Text("选区与已有标记相交",Modifier.align(Alignment.CenterVertically).padding(start=10.dp),style=MaterialTheme.typography.labelMedium)
-                                TextButton(enabled=permissions?.extract==true,onClick={ctx.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PDF",s.text));clear()}){Text("复制")}
-                                if(mark==null) TextButton(enabled=!ambiguous && permissions?.annotate==true && !saving,onClick={stage(s,null,color=recent)}){Text("高亮")}
-                                else TextButton(enabled=!saving,onClick={work.update(mark,null);clear()}){Text("取消高亮")}
-                                TextButton(enabled=permissions?.annotate==true && !saving,onClick={edit(Draft(s))}){Text("写批注")}
+                                if(mark==null) TextButton(enabled=!ambiguous && canEditPdf,onClick={stage(s,null,color=recent)}){Text("PDF 高亮")}
+                                else TextButton(enabled=!saving,onClick={work.update(mark,null);clear()}){Text("取消 PDF 高亮")}
+                                TextButton(enabled=canEditPdf,onClick={edit(Draft(s))}){Text("写 PDF 批注")}
                                 if(mark!=null) InkDot(InkColors.overlay(mark.color,false),"更改标记颜色",!saving){palette=true}
                                 if(ambiguous) TextButton(onClick={tool="marks"}){Text("选择标记")}
+                            }
 
                             }
                         }
                     }
                 }
                 draft?.let { d -> key(d.id,d.selection.start,d.selection.page) { AnnotationEditor(d,input,{input=it},authorName,{authorName=it.take(40)},saving,{if(inputDirty) confirmCancelInput=true else clear()},{finishInput()}) } }
-                if(chrome.bars && draft==null && tool!="thread") Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
+                if(chrome.bars && draft==null && tool!="thread") Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment=Alignment.CenterVertically) {
                     TextButton(onClick={if(chrome.navigation) ui.close() else ui.navigate()}){Text("$page / ${book.pages}")}
-                    TextButton(onClick={threadCandidates=null;tool="marks"}){Text("全部批注")}
+                    TextButton(enabled=!saving,onClick={threadCandidates=null;tool="marks"}){Text("全部批注")}
                     TextButton(onClick={pdf?.fit()}){Text("适合宽度")}
+                    if (canNote) {
+                        TextButton(onClick={editor=newNote()}){Text("记笔记")}
+                        TextButton(onClick={tool="notes"}){Text("本书笔记")}
+                    }
                     AppearanceButton()
-                    Box { TextButton(onClick={menu=true}){Text("更多")};DropdownMenu(menu,{menu=false}){
+                    returnPage?.let { p -> TextButton(onClick={clear();history.takeReturnPage()?.let {pdf?.jump(it)};returnPage=null}){Text("返回第 $p 页")} }
+                    }
+                    Box { TextButton(enabled=!saving,onClick={menu=true}){Text("更多")};DropdownMenu(menu,{menu=false}){
                         DropdownMenuItem({Text("适合整页")},{menu=false;pdf?.fitPage()})
                         DropdownMenuItem({Text("手动裁边")},{menu=false;tool="crop"})
-                        DropdownMenuItem({Text("填写、签名与页面整理")},{menu=false;tool="workshop"})
-                        DropdownMenuItem({Text("分享、导出与打印")},{menu=false;tool=if(dirty || inputDirty) "chooseOutput" else "savedOutput"})
-                    } };returnPage?.let { p -> TextButton(onClick={clear();history.takeReturnPage()?.let {pdf?.jump(it)};returnPage=null}){Text("返回第 $p 页")} }
+                        DropdownMenuItem({Text("填写、签名与页面整理")},{menu=false;if (permissions?.annotate!=true || book.encrypted || reference!=null) status="此文档不允许改写或已带数字签名" else tool="workshop"})
+                        DropdownMenuItem({Text("分享、导出与打印")},{menu=false;tool=if(dirty || inputDirty) "chooseOutput" else "file"})
+                    } }
                 }
             }
             if(wide && tool=="thread") Box(Modifier.width(discussionWidth).fillMaxHeight()) { discussion() }
@@ -412,7 +547,18 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
             palette=false; stage(s,null,activeMark,color)
         }
     }
+    editor?.let { note ->
+        NoteEditor(book,library,note) { editor=null; refreshNotes++ }
+    }
     when(tool){
+        "notes" -> BookNotes(book,library,onReference={ note ->
+            tool=""; refreshNotes++
+            if (reference == null) {
+                state.resumePage=page
+                state.referenceOrigin=pdf?.captureViewport()?.let { crop to it }
+            }
+            reference=note
+        },onClose={tool="";refreshNotes++})
         "search" -> Dialog(onDismissRequest={tool=""}) {Surface(shape=MaterialTheme.shapes.large){Column(Modifier.fillMaxWidth().heightIn(max=560.dp).padding(16.dp)){
             Text("文内搜索",style=MaterialTheme.typography.titleLarge);SearchTools(session){ hits,index -> tool="";searchHits=hits;locateSearch(index) };TextButton(onClick={tool=""}){Text("关闭")}
         }}}
@@ -420,32 +566,36 @@ private fun WorkingReader(work: PdfWorkspace, library: Library, password: CharAr
         "marks" -> ReviewMarks(annotations.filter { it.kind!="reply" && (threadCandidates==null || it.id in threadCandidates.orEmpty()) },{tool="";threadCandidates=null},{ m ->
             threadCandidates=null
             if(m.isThread()) openThread(m.id) else locateMark(m)
-        },{permissions?.annotate==true && work.editable(it)},work::update,replies=annotations.filter { it.kind=="reply" })
+        },{canEditPdf && work.editable(it)},work::update,replies=annotations.filter { it.kind=="reply" })
         "workshop" -> {
-            LaunchedEffect(file) {try { workshopInput=if(book.encrypted) file else work.materialize() } catch(e:CancellationException){throw e}catch(e:Exception){status=e.localizedMessage;tool=""} }
+            LaunchedEffect(file) {try { if(workshopInput==null) workshopInput=work.workshopInput(page) } catch(e:CancellationException){throw e}catch(e:Exception){status=e.localizedMessage;tool=""} }
             workshopInput?.let { inputFile -> WorkshopDialog(inputFile,book,page,library,{workshopInput=null;tool=""},{result,map ->
-                val target=map.indexOf(page); page=if(target>=0) target+1 else 1
-                work.stage(result,map); parsed=null;preview=null;clear();workshopInput=null;tool=""
+                page=work.restage(inputFile,result,map,page)
+                state.viewport=null; parsed=null;preview=null;clear();workshopInput=null;tool=""
             },{status=it},{workshopLeave=it}) }
         }
         "chooseOutput" -> AlertDialog(onDismissRequest={tool=""},title={Text("选择输出版本")},text={Text("当前修改尚未保存。")},
             confirmButton={TextButton(enabled=!saving,onClick={save {tool="savedOutput"}}){Text("保存并输出")}},
             dismissButton={Column { TextButton(onClick={tool="savedOutput"}){Text("输出上次保存的版本")};TextButton(onClick={tool=""}){Text("返回编辑")} }})
-        "savedOutput" -> LaunchedEffect(work.saved) {
-            try { delivery=work.savedForDelivery();tool="file" }
-            catch(e:CancellationException){throw e} catch(e:Exception){tool="";status="读取已保存副本失败：${e.localizedMessage}"}
-        }
-        "file" -> delivery?.let { FileTools(library,book,onDismiss={tool="";delivery=null},edited=it) }
+        "file", "savedOutput" -> FileTools(library,book,onDismiss={tool=""},edited=work.saved.file,
+            preferSaved=tool=="savedOutput" && !book.encrypted && !book.readOnlyOriginal,
+            prepareSaved=work::savedForDelivery)
         "page" -> { var input by remember { mutableStateOf("") };val target=input.trim().toIntOrNull()
             AlertDialog(onDismissRequest={tool=""},title={Text("跳到指定页")},text={OutlinedTextField(input,{input=it},label={Text("页码（1 至 ${book.pages}）")},singleLine=true,keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number))},confirmButton={TextButton(enabled=target!=null && target in 1..book.pages,onClick={target?.let(::jump);ui.close();tool=""}){Text("跳转")}},dismissButton={TextButton(onClick={tool=""}){Text("取消")}})
         }
     }
     url?.let { target -> AlertDialog(onDismissRequest={url=null},title={Text("打开外部网站？")},text={Text(target)},confirmButton={TextButton(onClick={url=null;try {val uri=Uri.parse(target);require(uri.scheme?.lowercase() in setOf("http","https") && !uri.host.isNullOrBlank() && uri.userInfo==null);ctx.startActivity(Intent(Intent.ACTION_VIEW,uri).addCategory(Intent.CATEGORY_BROWSABLE))}catch(_:Exception){status="无法打开此链接"}}){Text("打开")}},dismissButton={TextButton(onClick={url=null}){Text("取消")}}) }
     editMessage?.let { m -> AlertDialog(onDismissRequest={if(editValue==m.body.orEmpty()) editMessage=null else confirmCancelInput=true},title={Text("编辑批注")},text={ OutlinedTextField(editValue,{editValue=it},label={Text("批注内容")}) },
-        confirmButton={TextButton(enabled=editValue.isNotBlank(),onClick={work.update(m,m.copy(body=editValue.trim()));editMessage=null}){Text("完成")}},dismissButton={TextButton(onClick={if(editValue==m.body.orEmpty())editMessage=null else confirmCancelInput=true}){Text("取消")}}) }
+        confirmButton={TextButton(enabled=canEditPdf && work.editable(m) && editValue.isNotBlank(),onClick={work.update(m,m.copy(body=editValue.trim()));editMessage=null}){Text("完成")}},dismissButton={TextButton(onClick={if(editValue==m.body.orEmpty())editMessage=null else confirmCancelInput=true}){Text("取消")}}) }
     if(confirmCancelInput) AlertDialog(onDismissRequest={confirmCancelInput=false},title={Text("放弃正在输入的批注？")},confirmButton={TextButton(onClick={confirmCancelInput=false;if(editMessage!=null)editMessage=null else if(threadId!=null){replyText="";threadId=null;tool=""} else clear()}){Text("放弃输入")}},dismissButton={TextButton(onClick={confirmCancelInput=false}){Text("继续编辑")}})
-    afterLeave?.let { next -> AlertDialog(onDismissRequest={afterLeave=null}, title={Text("这份文档有未保存的修改")},text={Text("保存到阅构，不会改写源 PDF。")}, confirmButton={TextButton(onClick={afterLeave=null;val apply=workshopLeave;if(apply==null) save(next) else apply { save(next) }}){Text("保存并离开")}},dismissButton={Row { TextButton(onClick={afterLeave=null;snack.currentSnackbarData?.dismiss();clear();next()}){Text("放弃修改")};TextButton(onClick={afterLeave=null}){Text("继续阅读")} }}) }
+    afterLeave?.let { next -> AlertDialog(onDismissRequest={afterLeave=null;leaveCancelled()}, title={Text("这份文档有未保存的修改")},text={Text("保存到阅构，不会改写源 PDF。")}, confirmButton={TextButton(onClick={afterLeave=null;val apply=workshopLeave;if(apply==null) save(next) else apply { save(next) }}){Text("保存并离开")}},dismissButton={Row { TextButton(onClick={afterLeave=null;snack.currentSnackbarData?.dismiss();clear();next()}){Text("放弃修改")};TextButton(onClick={afterLeave=null;leaveCancelled()}){Text("继续阅读")} }}) }
     status?.let { AlertDialog(onDismissRequest={status=null},text={Text(it)},confirmButton={TextButton(onClick={status=null}){Text("知道了")}}) }
+}
+
+private fun PersonalNote.selection(content: ContentPage): ContentSelection? {
+    if (content.page != page) return null
+    val selection = content.select(start ?: return null, end ?: return null) ?: return null
+    return selection.takeIf { it.text == quote && it.rects.isNotEmpty() }
 }
 
 @Composable

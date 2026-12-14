@@ -59,7 +59,8 @@ internal fun workshopFields(doc: PDDocument): List<WorkshopField> {
             }
             else -> return@mapNotNull null
         }
-        WorkshopField(field, FormFieldInfo(name, field.alternateFieldName?.takeIf { it.isNotBlank() } ?: name, value, options, kind))
+        WorkshopField(field, FormFieldInfo(name, field.alternateFieldName?.takeIf { it.isNotBlank() } ?: name, value, options, kind,
+            if (field is PDChoice) field.optionsDisplayValues else options))
     }
 }
 

@@ -45,11 +45,13 @@ data class ContentLink(val rect: ContentRect, val target: ContentTarget)
 data class ContentOutline(val title: String, val depth: Int, val target: ContentTarget?)
 data class ContentPermissions(val extract: Boolean, val annotate: Boolean)
 data class ContentSelection(val page: Int, val start: Int, val end: Int, val text: String, val rects: List<ContentRect>, val bands: List<ContentRect> = rects)
-data class BookSearchResult(val hits: List<ContentSelection>, val hasText: Boolean, val failedPages: Int)
+data class BookSearchResult(val hits: List<ContentSelection>, val hasText: Boolean, val failedPages: Int,
+                            val snippets: List<String> = emptyList())
 
 internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () -> Unit,
     extract: (P, Int) -> ContentPage): BookSearchResult {
     val hits = mutableListOf<ContentSelection>()
+    val snippets = mutableListOf<String>()
     var hasText = false
     var failed = 0
     for ((index, page) in pages.withIndex()) {
@@ -57,7 +59,17 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
         try {
             val parsed = extract(page, index + 1)
             if (parsed.text.isNotBlank()) hasText = true
-            hits += parsed.search(query, 100 - hits.size)
+            for (match in parsed.search(query, 100 - hits.size)) {
+                val text = parsed.text
+                var start = match.start
+                var end = match.end
+                repeat(16) {
+                    if (start > 0) start = text.offsetByCodePoints(start, -1)
+                    if (end < text.length) end = text.offsetByCodePoints(end, 1)
+                }
+                snippets += text.substring(start, end).replace('\n', ' ')
+                hits += match
+            }
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -66,7 +78,7 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
         checkActive()
         if (hits.size == 100) break
     }
-    return BookSearchResult(hits, hasText, failed)
+    return BookSearchResult(hits, hasText, failed, snippets)
 }
 
 internal data class Glyph(val start: Int, val end: Int, val rect: ContentRect,

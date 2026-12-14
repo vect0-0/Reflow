@@ -19,7 +19,7 @@ import kotlin.math.roundToInt
 /** Geometry is relative to the displayed, rotated CropBox. Page numbers are one-based; color is ARGB. */
 data class NativeMark(val id: String, val page: Int, val kind: String, val rects: List<ContentRect>,
     val body: String?, val color: Int, val lines: List<List<Pair<Float, Float>>> = emptyList(),
-    val author: String? = null, val createdAt: Long? = null, val parentId: String? = null, val quote: String? = null)
+    val author: String? = null, val createdAt: Long? = null, val parentId: String? = null, val quote: String? = null, val locked: Boolean = false)
 
 fun legacyDiscussionId(highlightId: String): String = "legacy-discussion:$highlightId"
 
@@ -79,7 +79,7 @@ object PdfAnnotations {
                 if(arr.size()==0) continue
                 // Link and other unsupported appearances remain the renderer's responsibility.
                 if(page.annotations.any { it.subtype=="Widget" }) {
-                    PdfConvert.flattenVisible(doc,page,false,check)
+                    PdfConvert.flattenVisible(doc,page,false,check=check)
                 }
                 for(i in arr.size()-1 downTo 0) {
                     val dictionary = arr.getObject(i) as? COSDictionary ?: continue
@@ -144,7 +144,8 @@ object PdfAnnotations {
             }.orEmpty() else emptyList()
             if (kind == "ink" && lines.isEmpty()) return null
             return NativeMark(id, page, kind, rects, dict.getString("Contents"), dict.argb(kind), lines,
-                dict.getString("T"), dict.markCreationTime(), quote = dict.getString("ReflowQuote"))
+                dict.getString("T"), dict.markCreationTime(), quote = dict.getString("ReflowQuote"),
+                locked = dict.lockedMark() || dict.getCOSDictionary(POPUP)?.lockedMark() == true)
         }
     }
 

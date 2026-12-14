@@ -26,12 +26,25 @@ import java.io.OutputStream
 import kotlinx.coroutines.*
 
 @Composable
-fun FileTools(library: Library, book: Book, onDismiss: () -> Unit, edited: File = library.file(book.id), allowPrint: Boolean = true) {
+fun FileTools(library: Library, book: Book, onDismiss: () -> Unit, edited: File = library.file(book.id), allowPrint: Boolean = true,
+              preferSaved: Boolean = false, prepareSaved: (suspend () -> File)? = null) {
     val ctx = LocalContext.current
     val original = remember(library, book.id) { library.file(book.id) }
-    var saved by rememberSaveable(book.id) { mutableStateOf(false) }
+    var saved by rememberSaveable(book.id) { mutableStateOf(preferSaved) }
+    var resolved by remember(book.id, edited) { mutableStateOf<File?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    if (saved && !book.encrypted && prepareSaved != null && resolved == null) {
+        LaunchedEffect(book.id, edited) {
+            try { resolved = prepareSaved() }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { error = "无法准备编辑副本，仍可交付原件。"; saved = false }
+        }
+        AlertDialog(onDismissRequest = { saved = false }, text = { Text("正在准备已保存副本") },
+            confirmButton = { TextButton(onClick = { saved = false }) { Text("取消") } })
+        return
+    }
     val useSaved = saved && !book.encrypted
-    val source = if (useSaved) edited else original
+    val source = if (useSaved) resolved ?: edited else original
     val label = if (useSaved) "已保存编辑副本" else "原件"
     val name = safeOutputStem(book.name) + (if (useSaved) "-已保存" else "") + ".pdf"
     val work = rememberOutputWork()
@@ -53,9 +66,10 @@ fun FileTools(library: Library, book: Book, onDismiss: () -> Unit, edited: File 
     AlertDialog(onDismissRequest = { if (!work.busy) onDismiss() }, title = { Text("PDF 文件工具") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             Text(book.name)
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Row {
                 FilterChip(selected = !useSaved, onClick = { saved = false; work.message = "" }, enabled = !work.busy, label = { Text("原件") })
-                FilterChip(selected = useSaved, onClick = { saved = true; work.message = "" }, enabled = !work.busy && !book.encrypted,
+                FilterChip(selected = useSaved, onClick = { error = null; saved = true; work.message = "" }, enabled = !work.busy && !book.encrypted && !book.readOnlyOriginal,
                     label = { Text("已保存编辑副本") })
             }
             Text(when {
@@ -133,7 +147,7 @@ internal fun writePrintPages(ctx: Context, file: File, attrs: PrintAttributes, r
                              out: OutputStream, check: () -> Unit): Array<PageRange> {
     check()
     val selected: (Int) -> Boolean = { i -> ranges.any { i in it.start..it.end } }
-    return PdfConvert.withRenderSource(ctx, file, true, selected, check) { prepared -> PdfConvert.withRenderer(prepared) { src ->
+    return PdfConvert.withRenderSource(ctx, file, true, selected, check, printing = true) { prepared -> PdfConvert.withRenderer(prepared) { src ->
         val pdf = PrintedPdfDocument(ctx, attrs)
         try {
             val written = mutableListOf<PageRange>()

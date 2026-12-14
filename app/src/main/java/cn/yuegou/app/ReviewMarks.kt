@@ -71,6 +71,7 @@ internal fun reviewReplyCounts(roots: List<NativeMark>, replies: List<NativeMark
                                 if (mark.isThread()) Text("${mark.byline()} · ${counts[mark.id] ?: 0} 条回复", style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            if (mark.locked) Text("此批注已锁定", style = MaterialTheme.typography.bodySmall)
                             if (editable(mark) && !mark.isThread()) TextButton(onClick = { removing = mark }) { Text("删除") }
                             HorizontalDivider()
                         }
@@ -81,5 +82,5 @@ internal fun reviewReplyCounts(roots: List<NativeMark>, replies: List<NativeMark
         }
     }
     removing?.let { mark -> AlertDialog(onDismissRequest={removing=null}, title={Text("删除这条批注？")},
-        confirmButton={TextButton(onClick={update(mark,null);removing=null}){Text("确认删除")}},dismissButton={TextButton(onClick={removing=null}){Text("取消")}}) }
+        confirmButton={TextButton(enabled=mark in marks && editable(mark),onClick={if (mark in marks && editable(mark)) update(mark,null);removing=null}){Text("确认删除")}},dismissButton={TextButton(onClick={removing=null}){Text("取消")}}) }
 }

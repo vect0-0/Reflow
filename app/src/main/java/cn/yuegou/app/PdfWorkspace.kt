@@ -24,7 +24,13 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
     private var index by mutableStateOf(baseline.rows())
     private val pending = mutableStateMapOf<String, NativeMark?>()
     private val newRows = mutableMapOf<String, TextAnnotation>()
-    private var saving = false
+    private var saving by mutableStateOf(false)
+    var stagedBookmarks by mutableStateOf(emptySet<Int>())
+        private set
+    fun toggleStagedBookmark(page: Int) {
+        if (saving || page !in 1..pages || previous[page - 1] != null) return
+        stagedBookmarks = if (page in stagedBookmarks) stagedBookmarks - page else stagedBookmarks + page
+    }
     private fun checkIdle() = check(!saving) { "工作版本正在保存" }
     var native by mutableStateOf(emptyList<NativeMark>()); private set
     val dirty get() = preview != null || pending.isNotEmpty()
@@ -35,7 +41,8 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
     fun visible(): List<NativeMark> = base().apply {
         for ((id, mark) in pending) if (mark == null) remove(id) else put(id, mark)
     }.values.toList()
-    fun editable(mark: NativeMark) = !source.encrypted || mark.id in index || mark.id in newRows
+    fun editable(mark: NativeMark) = !saving && !source.readOnlyOriginal && !mark.locked &&
+        (!source.encrypted || mark.id in index || mark.id in newRows)
     fun newPaper(): File = temporary("review-paper-")
     private fun temporary(prefix: String) = File.createTempFile(prefix, ".pdf", ctx.cacheDir).also(owned::add)
     fun loaded(marks: List<NativeMark>) { native = marks }
@@ -71,11 +78,9 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
     }
 
     fun update(mark: NativeMark, replacement: NativeMark?) {
-        checkIdle()
-        if (replacement == mark) return
-        check(editable(mark)) { "不能修改加密原件内的批注" }
+        if (saving || replacement == mark || !editable(mark)) return
         val visible = visible().associateBy { it.id }
-        check(visible[mark.id] == mark) { "批注已更改，请重新选择" }
+        if (visible[mark.id] != mark) return
         if (replacement != null) {
             require(replacement.copy(body = mark.body, color = mark.color) == mark) { "仅支持更改正文或颜色" }
             require(mark.kind != "highlight" || replacement.body == null)
@@ -91,7 +96,7 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
             val queue = ArrayDeque(listOf(mark.id))
             val seen = hashSetOf(mark.id)
             while (queue.isNotEmpty()) for (child in children[queue.removeFirst()].orEmpty()) {
-                check(editable(child)) { "不能修改加密原件内的回复" }
+                if (!editable(child)) return
                 if (seen.add(child.id)) queue.addLast(child.id)
             }
             for (id in seen) change(id, null)
@@ -146,6 +151,43 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
         return rows
     }
 
+    private var workshop: WorkshopDraft? = null
+    private var workshopBase: Map<String, TextAnnotation>? = null
+
+    suspend fun workshopInput(page: Int): WorkshopDraft {
+        val draft = workshop
+        if (draft != null && pending.isEmpty()) {
+            draft.restore(page)
+            return draft
+        }
+        val prepared = materialize()
+        draft?.temps?.close()
+        workshopBase = editedRows()
+        return WorkshopDraft(prepared, ctx.cacheDir).also { workshop = it }
+    }
+
+    fun restage(draft: WorkshopDraft, result: File, map: List<Int?>, page: Int): Int {
+        val oldPages = draft.staged?.pages
+        val newPages = draft.state.leaves
+        if (oldPages == null) {
+            stage(result, map)
+            return map.indexOf(page).takeIf { it >= 0 }?.plus(1) ?: 1
+        }
+        val pendingBookmarks = stagedBookmarks.mapNotNull { oldPages.getOrNull(it - 1)?.key }
+        val oldPositions = oldPages.mapIndexed { i, leaf -> leaf.key to previous[i] }.toMap()
+        val base = requireNotNull(workshopBase)
+        val originalCount = oldPages.firstOrNull { it.source.file == draft.current }?.source?.count
+            ?: newPages.firstOrNull { it.source.file == draft.current }?.source?.count ?: 0
+        val originalPages = (1..originalCount).map { oldPositions[draft.current to it] }
+        val origin = oldPages.getOrNull(page - 1)?.key
+        check(result.isFile && result.canonicalFile.toPath().startsWith(ctx.cacheDir.canonicalFile.toPath()))
+        index = base
+        previous = originalPages
+        stage(result, map)
+        stagedBookmarks = newPages.mapIndexedNotNull { i, leaf -> (i + 1).takeIf { leaf.key in pendingBookmarks } }.toSet()
+        return newPages.indexOfFirst { it.key == origin }.takeIf { it >= 0 }?.plus(1) ?: 1
+    }
+
     fun stage(result: File, map: List<Int?>) {
         checkIdle()
         check(!source.encrypted)
@@ -155,19 +197,21 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
         map.forEachIndexed { i, old -> if (old != null) destination.putIfAbsent(old, i + 1) }
         index = editedRows().values.mapNotNull { row -> destination[row.page]?.let { row.copy(page = it) } }.associateBy { it.id }
         owned.add(result)
+        stagedBookmarks = stagedBookmarks.mapNotNullTo(mutableSetOf()) { destination[it] }
         previous = map.map { i -> i?.let { previous[it - 1] } }
         preview = result
         native = emptyList()
         pending.clear(); newRows.clear()
     }
 
-    suspend fun save() {
+    suspend fun save(position: Int? = null) {
+        check(!source.readOnlyOriginal)
         checkIdle()
         saving = true
-        try { commit() } finally { saving = false }
+        try { commit(position) } finally { saving = false }
     }
 
-    private suspend fun commit() {
+    private suspend fun commit(position: Int?) {
         var rows = editedRows().values.toList()
         if (source.encrypted) {
             check(preview == null)
@@ -185,26 +229,31 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
             val expected = saved.revision; val count = pages; val map = previous
             val next = withContext(Dispatchers.IO) {
                 val temp = versions.stage(source)
-                try { prepared.copyTo(temp, overwrite = true); versions.publish(source, expected, temp, count, emptyList(), map, edit) }
+                try { prepared.copyTo(temp, overwrite = true); versions.publish(source, expected, temp, count, emptyList(), map, edit, position, stagedBookmarks) }
                 finally { temp.delete() }
             }
             // Preserve the visibility filtering of reviewPaper while the new reader opens.
             val shown = visible().mapTo(hashSetOf()) { it.id }
             native = actual.values.filter { it.id in shown }
-            saved = next; preview = null; previous = (1..count).toList()
+            workshop?.temps?.close(); workshop = null; workshopBase = null
+            saved = next; stagedBookmarks = emptySet(); preview = null; previous = (1..count).toList()
         }
         committed = LocalAnnotations(rows.sortedWith(compareBy({ it.page }, { it.createdAt }, { it.id })), emptyList())
         index = rows.associateBy { it.id }
         pending.clear(); newRows.clear()
     }
 
-    override fun close() { owned.forEach { it.delete() }; owned.clear() }
+    override fun close() { workshop?.temps?.close(); owned.forEach { it.delete() }; owned.clear() }
 
     companion object {
-        suspend fun open(context: Context, book: Book): PdfWorkspace = withContext(Dispatchers.IO) {
-            val ctx = context.applicationContext; val versions = WorkingPdfStore(ctx)
-            val (current, local) = versions.openWorkspace(book)
-            PdfWorkspace(ctx, book, versions, current, local)
+        suspend fun open(context: Context, book: Book): PdfWorkspace {
+            val ctx = context.applicationContext
+            val versions = WorkingPdfStore(ctx)
+            val (current, local) = withContext(Dispatchers.IO) {
+                if (book.readOnlyOriginal) versions.current(book) to LocalAnnotations(emptyList(),emptyList())
+                else versions.openWorkspace(book)
+            }
+            return PdfWorkspace(ctx, book, versions, current, local)
         }
     }
 }
@@ -230,7 +279,7 @@ private fun project(physical: List<NativeMark>, rows: Map<String, TextAnnotation
         if (overlay) {
             val local = row.asMark()
             result[row.id] = if (embedded?.kind == local.kind) local.copy(
-                author = local.author ?: embedded.author, createdAt = local.createdAt ?: embedded.createdAt,
+                locked = embedded.locked, author = local.author ?: embedded.author, createdAt = local.createdAt ?: embedded.createdAt,
                 quote = local.quote ?: embedded.quote) else local
         } else if (embedded != null && embedded.kind == row.kind && embedded.page == row.page) {
             // Older saved revisions carried their selection quote/time only in SQLite. The PDF

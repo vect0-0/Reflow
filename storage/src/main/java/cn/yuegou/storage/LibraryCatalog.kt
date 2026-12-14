@@ -4,7 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-internal class LibraryCatalog private constructor(private val context: Context) : SQLiteOpenHelper(context, NAME, null, 8) {
+internal class LibraryCatalog private constructor(private val context: Context) : SQLiteOpenHelper(context, NAME, null, 10) {
     override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -15,10 +15,12 @@ internal class LibraryCatalog private constructor(private val context: Context) 
         addAnnotationColor(db)
         addWorkingState(db)
         addDiscussions(db)
+        addCleanup(db)
+        addItems(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1 until newVersion && newVersion in 5..8) { "不支持的书架版本" }
+        check(oldVersion in 1 until newVersion && newVersion in 5..10) { "不支持的书架版本" }
         if (oldVersion == 1) addDiscoveryAndMarks(db)
         if (oldVersion < 3) addHighlights(db)
         if (oldVersion < 4) db.execSQL("ALTER TABLE books ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0")
@@ -32,6 +34,38 @@ internal class LibraryCatalog private constructor(private val context: Context) 
             }
         }
         if (oldVersion < 8 && newVersion >= 8) addDiscussions(db)
+        if (oldVersion < 9 && newVersion >= 9) addCleanup(db)
+        if (oldVersion < 10 && newVersion >= 10) addItems(db)
+    }
+
+    private fun addCleanup(db: SQLiteDatabase) =
+        db.execSQL("CREATE TABLE pending_cleanup(book_id TEXT NOT NULL PRIMARY KEY)")
+
+    private fun addItems(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'PDF'")
+        db.execSQL("ALTER TABLE books ADD COLUMN encoding TEXT NOT NULL DEFAULT 'UTF-8'")
+        db.execSQL("ALTER TABLE books ADD COLUMN text_offset INTEGER NOT NULL DEFAULT 0")
+        // Existing book_sources already describes content provenance. Do not rekey it or
+        // rewrite any PDF to introduce independently addressable link-only items.
+        db.execSQL("""CREATE TABLE items(item_id TEXT NOT NULL PRIMARY KEY,
+            book_id TEXT UNIQUE REFERENCES books(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, url TEXT UNIQUE, added INTEGER NOT NULL,
+            CHECK (book_id IS NOT NULL OR url IS NOT NULL))""")
+        db.execSQL("""INSERT INTO items(item_id,book_id,title,added)
+            SELECT id,id,name,COALESCE(opened_at,0) FROM books""")
+        db.execSQL("CREATE TABLE topics(id TEXT NOT NULL PRIMARY KEY,name TEXT NOT NULL UNIQUE COLLATE NOCASE)")
+        db.execSQL("""CREATE TABLE item_topics(item_id TEXT NOT NULL REFERENCES items(item_id) ON DELETE CASCADE,
+            topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,PRIMARY KEY(item_id,topic_id))""")
+        db.execSQL("CREATE INDEX topic_items ON item_topics(topic_id,item_id)")
+        db.execSQL("""CREATE TABLE personal_notes(id TEXT NOT NULL PRIMARY KEY,
+            book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
+            page INTEGER,start INTEGER,end INTEGER,quote TEXT NOT NULL,body TEXT NOT NULL,
+            highlight INTEGER NOT NULL,version INTEGER NOT NULL,updated INTEGER NOT NULL)""")
+        db.execSQL("CREATE INDEX personal_anchors ON personal_notes(book_id,revision,page)")
+        check(db.compileStatement("SELECT (SELECT COUNT(*) FROM books)=(SELECT COUNT(*) FROM items)").use {
+            it.simpleQueryForLong() == 1L
+        }) { "书架迁移数量不匹配" }
+        check(db.rawQuery("PRAGMA foreign_key_check", null).use { !it.moveToFirst() }) { "书架迁移关联异常" }
     }
 
     private fun addDiscussions(db: SQLiteDatabase) {

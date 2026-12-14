@@ -34,6 +34,13 @@ class WorkingPdfStore(context: Context) {
     private val catalog = LibraryCatalog.get(app)
     private val library = Library(app)
 
+    // Readers and output jobs can retain a File after the catalog has moved on. In this
+    // single-process app, conservatively retain every revision issued during this process.
+    private companion object {
+        val pinned = mutableSetOf<File>()
+        val generatedName = Regex("saved-[0-9]+[.]pdf")
+    }
+
     private data class State(val revision: Long, val pages: Int, val asset: String?, val position: Int, val encrypted: Boolean)
 
     private fun state(db: SQLiteDatabase, id: String): State = db.rawQuery(
@@ -51,18 +58,35 @@ class WorkingPdfStore(context: Context) {
     }
 
     fun current(book: Book): WorkingPdf = synchronized(LibraryCatalog.lock) {
+        if (book.readOnlyOriginal) return@synchronized WorkingPdf(library.file(book.id), 0, book.pages)
         val s = state(catalog.readableDatabase, book.id)
         val file = if (s.revision == 0L) library.file(book.id) else {
             val dir = directory(book.id)
-            val asset = File(dir, requireNotNull(s.asset))
-            check(asset.canonicalFile.parentFile == dir && asset.name.startsWith("saved-") && asset.name == s.asset) { "工作副本路径无效" }
+            val asset = File(dir, s.asset ?: throw IOException("工作副本路径缺失"))
+            if (asset.canonicalFile.parentFile != dir || !asset.name.startsWith("saved-") || asset.name != s.asset)
+                throw IOException("工作副本路径无效")
             asset
         }
         if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) throw IOException("本地副本不存在，请重新导入")
+        if (s.revision > 0L) pinned.add(file)
         WorkingPdf(file, s.revision, s.pages)
     }
 
+    /** Only after a validated reopen and under the same lock as publication. If the
+     * current revision is missing or corrupt, retain even unpinned versions for recovery. */
+    internal fun reclaimAfterValidation(current: WorkingPdf) {
+        check(Thread.holdsLock(LibraryCatalog.lock))
+        if (current.revision <= 0 || current.file !in pinned) return
+        current.file.parentFile?.listFiles()?.forEach { file ->
+            if (file !in pinned && generatedName.matches(file.name) &&
+                Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                file.delete() // A failed removal is harmless; the next reopen retries it.
+            }
+        }
+    }
+
     fun stage(book: Book): File = synchronized(LibraryCatalog.lock) {
+        check(!book.readOnlyOriginal) { "已保存的修订不可用，原件只能阅读" }
         check(!state(catalog.readableDatabase, book.id).encrypted) { "加密 PDF 不支持保存解密工作副本" }
         val dir = directory(book.id)
         Files.createDirectories(dir.toPath())
@@ -103,6 +127,7 @@ class WorkingPdfStore(context: Context) {
 
     /** Pin the immutable file and its local overlays to the same SQLite snapshot. */
     fun openWorkspace(book: Book): Pair<WorkingPdf, LocalAnnotations> = synchronized(LibraryCatalog.lock) {
+        check(!book.readOnlyOriginal) { "已保存的修订不可用，原件只能阅读" }
         val db = catalog.readableDatabase
         db.transaction { current(book) to local(db, book) }
     }
@@ -141,7 +166,9 @@ class WorkingPdfStore(context: Context) {
     /** changes address pages in expected's coordinate system. pageMap[newPage-1] is the 1-based
      * old ordinal or null for another source. The supplied stage is consumed after any attempt. */
     suspend fun publish(book: Book, expected: Long, staged: File, pages: Int, changes: List<AnnotationChange>, pageMap: List<Int?>,
-                        workspace: WorkspaceAnnotations? = null): WorkingPdf = withContext(Dispatchers.IO) {
+                        workspace: WorkspaceAnnotations? = null, position: Int? = null,
+                        addedBookmarks: Set<Int> = emptySet()): WorkingPdf = withContext(Dispatchers.IO) {
+        check(!book.readOnlyOriginal) { "已保存的修订不可用，原件只能阅读" }
         val dir = directory(book.id)
         require(staged.parentFile?.canonicalFile == dir && staged.name.startsWith("stage-") && staged.name.endsWith(".tmp") &&
             Files.isRegularFile(staged.toPath(), LinkOption.NOFOLLOW_LINKS)) { "不是此文档的暂存文件" }
@@ -155,7 +182,9 @@ class WorkingPdfStore(context: Context) {
             val batch = changes.map { it.snapshot() }
             // Copy before validation: a caller keeping a writable stage descriptor cannot mutate
             // a validated revision. No published filename (including an older revision) is reused.
-            val asset = File.createTempFile("saved-", ".pdf", dir)
+            val asset = synchronized(LibraryCatalog.lock) {
+                File.createTempFile("saved-", ".pdf", dir).also { pinned.add(it) }
+            }
             candidate = asset
             staged.inputStream().use { input -> asset.outputStream().use { output ->
                 val buffer = ByteArray(64 * 1024)
@@ -184,19 +213,28 @@ class WorkingPdfStore(context: Context) {
                         AnnotationStore(app).applyChanges(db, book.id, s.pages, batch) { ensureActive() }
                     }
                     if (!mapping.identity) remapRows(db, book.id, mapping, workspace == null) { ensureActive() }
+                    db.execSQL("""UPDATE personal_notes SET revision=?,version=version+1
+                        WHERE book_id=? AND revision=?""", arrayOf<Any>(next,book.id,expected))
+                    require(position == null || position in 1..pages)
+                    for (page in addedBookmarks) {
+                        require(page in 1..pages)
+                        db.execSQL("INSERT OR IGNORE INTO bookmarks(book_id,page) VALUES(?,?)", arrayOf<Any>(book.id,page))
+                    }
                     if (expected == 0L) {
                         db.delete("highlights", "book_id=?", arrayOf(book.id))
                         db.delete("page_notes", "book_id=?", arrayOf(book.id))
                     }
                     db.execSQL("UPDATE books SET revision=?,working_asset=?,pages=?,position=? WHERE id=?",
-                        arrayOf(next,asset.name,pages,mapping.progress(s.position),book.id))
+                        arrayOf(next,asset.name,pages,position ?: mapping.progress(s.position),book.id))
                     ensureActive()
                 }
                 committed = true
                 WorkingPdf(asset, next, pages)
             }
         } finally {
-            if (!committed) candidate?.delete()
+            if (!committed) candidate?.let {
+                synchronized(LibraryCatalog.lock) { pinned.remove(it); it.delete() }
+            }
             staged.delete()
         }
     }
@@ -223,11 +261,14 @@ class WorkingPdfStore(context: Context) {
             db.execSQL("DELETE FROM annotations WHERE book_id=? AND page NOT IN (SELECT src FROM work_pages)", args)
             db.execSQL("UPDATE annotations SET page=(SELECT MIN(dest) FROM work_pages WHERE src=annotations.page) WHERE book_id=?", args)
         }
+        // A deleted page has no destination. Keep the note but never attach it to a neighbor.
+        db.execSQL("""UPDATE personal_notes SET page=(SELECT MIN(dest) FROM work_pages WHERE src=personal_notes.page)
+            WHERE book_id=? AND revision=(SELECT revision FROM books WHERE id=?)""", arrayOf(id,id))
         val marked = db.rawQuery("SELECT dest FROM work_pages JOIN bookmarks ON page=src AND book_id=? ORDER BY dest", args).use { c ->
             buildList { while (c.moveToNext()) add(c.getInt(0)) }
         }
         db.delete("bookmarks", "book_id=?", args)
-        for (page in marked) db.execSQL("INSERT INTO bookmarks(book_id,page) VALUES(?,?)", arrayOf(id,page))
+        for (page in marked) db.execSQL("INSERT INTO bookmarks(book_id,page) VALUES(?,?)", arrayOf<Any>(id,page))
         db.execSQL("DROP TABLE work_pages")
     }
 
@@ -267,6 +308,7 @@ class WorkingPdfStore(context: Context) {
         // Working directories are flat. Never traverse or delete the target of a symlink.
         Files.newDirectoryStream(dir.toPath()).use { entries -> entries.forEach { Files.deleteIfExists(it) } }
         Files.deleteIfExists(dir.toPath())
+        pinned.removeAll { it.parentFile == dir }
     }
 }
 

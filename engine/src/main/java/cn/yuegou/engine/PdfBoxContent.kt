@@ -26,7 +26,7 @@ class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeabl
         }
     }
     val pageCount = doc.numberOfPages
-    val permissions = doc.currentAccessPermission.let { ContentPermissions(it.canExtractContent(), it.canModifyAnnotations()) }
+    val permissions = doc.currentAccessPermission.let { ContentPermissions(it.canExtractContent(), it.canModifyAnnotations() && !doc.documentCatalog.cosObject.containsKey(com.tom_roush.pdfbox.cos.COSName.PERMS) && doc.signatureDictionaries.isEmpty()) }
     @Synchronized fun labels(): List<String> {
         val labels = doc.documentCatalog.pageLabels?.labelsByPageIndices
         return List(pageCount) { labels?.getOrNull(it) ?: (it+1).toString() }

@@ -32,7 +32,7 @@ internal fun findPdfs(rootId: String, checkActive: () -> Unit, onFolder: (String
                 val path = if (folder.isEmpty()) entry.name else "$folder/${entry.name}"
                 onFolder(path)
                 pending.addLast(entry.documentId to path)
-            } else if (!entry.virtual && (entry.mime.equals("application/pdf", ignoreCase = true) || entry.name.endsWith(".pdf", ignoreCase = true))) {
+            } else if (!entry.virtual && candidateFormat(entry.name,entry.mime) != null) {
                 result += FoundPdf(entry, folder)
             }
         }

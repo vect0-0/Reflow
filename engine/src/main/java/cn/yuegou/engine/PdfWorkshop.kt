@@ -11,7 +11,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 /** Full PDF field name, accessible label, current value and (for choices) export values. */
-data class FormFieldInfo(val name: String, val label: String, val value: String, val options: List<String>, val kind: String)
+data class FormFieldInfo(val name: String, val label: String, val value: String, val options: List<String>, val kind: String,
+                         val labels: List<String> = options)
 
 /** One-based source page and additional clockwise rotation in multiples of 90 degrees. */
 data class Sheet(val file: File, val page: Int, val rotation: Int = 0)
