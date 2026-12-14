@@ -1,0 +1,138 @@
+/* Fixed-format 360 x 780 phone studies. The board reflows, the phone does not. */
+:root {
+  --ink: #192423; --green: #006b57; --gray: #586663; --line: #e4e8e6;
+  --tint: #d4f2e7; --accent: #fbd978; --paper: #fff;
+  font: 15px/1.5 "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  color: var(--ink); letter-spacing: 0;
+}
+* { box-sizing: border-box }
+body { margin:0; background:#e8edec }
+.board { display:flex; gap:24px; justify-content:center; padding:24px;
+  width:fit-content; margin:0 auto; align-items:center; background:#e8edec }
+.phone { width:360px; flex:none; position:relative; height:780px; overflow:hidden;
+  background:var(--paper); border-radius:22px; outline:1px solid #c7d1ce; outline-offset:0 }
+.status, header, .row, .line, .tools, .tabs, .nav, .nav div, .icon, .mini,
+.fab, .action, .primary, .quote-tools, .radio, .look, .paperhead { display:flex; align-items:center }
+.status { height:36px; padding:0 21px; gap:5px; font:600 14px system-ui }
+.status svg { height:16px; width:16px; stroke-width:2.3 }
+.status svg:last-child { height:20px; width:20px }
+.spacer { flex:1; min-width:0 }
+svg.ico { display:block; flex:none }
+header { padding:0 8px 0 20px; height:60px }
+h1,h2,h3,h4,p { margin:0 }
+h1 { flex:1; font-size:25px; font-weight:650 }
+h2 { font-size:19px; line-height:1.45; font-weight:600 }
+h3 { font-size:16px; font-weight:550; line-height:1.45 }
+.icon { width:48px; height:48px; justify-content:center; flex:none }
+header.back { padding-left:4px }
+header.back h1 { font-size:19px; padding-left:4px }
+h4, .meta, .small { font-size:13px; font-weight:400; color:var(--gray) }
+.green, .action { color: var(--green) }
+.action { gap:6px; min-height:48px; font-size:15px; font-weight:550 }
+.line { gap:8px }
+.base { position:absolute; bottom:0; left:0; right:0; z-index:5 }
+.handle { height:21px; display:grid; place-items:center }
+.handle:after { content:""; background:currentColor; opacity:.84; width:104px; height:4px; border-radius:3px }
+.nav { height:69px; justify-content:space-around; padding:4px 8px 0; color:var(--gray) }
+.nav div { flex-direction:column; width:100px; font-size:12px; gap:3px; font-weight:500 }
+.nav i { display:grid; place-items:center; width:60px; height:32px; border-radius:19px }
+.nav .selected { color:#064b3c; font-weight:600 }
+.nav .selected i { background:var(--tint) }
+.navigation { border-top:1px solid var(--line); background:#f8faf9 }
+.fab { width:56px; height:56px; justify-content:center; position:absolute; bottom:108px; right:18px;
+  border-radius:18px; color:white; background:var(--green); box-shadow:0 2px 4px #0a443731 }
+.resume { margin:14px 20px 24px; display:flex; align-items:center; gap:18px; position:relative }
+.resume>.spacer>.icon { position:absolute; top:-3px; right:-12px; color:var(--gray) }
+.resume h2 { font-size:20px; margin:7px 0 9px }
+.resume .meta { font-size:13px; display:flex; align-items:center; gap:5px }
+.resume b { font-size:13px; color:var(--green); font-weight:600 }
+.progress { height:4px; border-radius:2px; margin:11px 0 4px; background:#e3ebe8 }
+.progress:before { content:""; display:block; width:61.76%; background:var(--green); height:100%; border-radius:2px }
+.tabs { font-size:15px; gap:23px; border-bottom:1px solid var(--line); height:52px; padding:0 8px 0 20px; color:var(--gray) }
+.tabs span { display:flex; align-items:center; min-height:52px }
+.tabs .active { color:var(--green); font-weight:600; position:relative }
+.tabs .active:after { content:""; position:absolute; bottom:0; left:0; right:0; height:3px; background:var(--green); border-radius:4px 4px 0 0 }
+.row { gap:14px; margin:0 8px 0 20px; height:79px }
+.row .spacer { border-bottom:1px solid var(--line); height:100%; display:flex; flex-direction:column; justify-content:center; margin-right:-14px }
+.row h3 { margin-bottom:5px }
+.row .meta { display:flex; gap:5px; align-items:center }
+.row>.icon { color:var(--gray) }
+.mini { width:40px; height:53px; border:1px solid #0001; flex:none; overflow:hidden;
+  justify-content:center; border-radius:2px; position:relative; box-shadow:0 1px 3px #0001 }
+.mini.cover { width:88px; height:118px; box-shadow:0 3px 9px #17292224 }
+.mini.cover svg, .mini.art svg { height:100%; width:100% }
+.mini.link { background:#e8eeff; color:#344f9e; border:0; box-shadow:none; border-radius:8px; height:42px }
+.mini.paper { display:block; padding:5px 4px; background:white }
+.mini.paper i { display:block; width:100%; height:2px; margin:2px 0; background:#ccd1d2 }
+.mini.paper i:first-child { height:4px; background:#4a5151; width:85% }
+.mini.paper i:nth-child(3) { height:11px; background:repeating-linear-gradient(90deg,var(--art) 0 3px,#fff 3px 4px) }
+.mini.paper i:nth-child(5) { width:77% }
+.topic { margin:10px 20px 9px; display:flex; align-items:center; gap:12px }
+.topic h1 { font-size:25px }
+.topic .icon { color:var(--green); background:#e4f3ed; border-radius:8px }
+.dim { z-index:7; position:absolute; inset:0; background:#071d1c55 }
+.sheet { background:white; padding:0 20px; border-radius:22px 22px 0 0; z-index:8 }
+.grip { width:34px; height:4px; border-radius:4px; background:#c5cecb; margin:12px auto 4px }
+.sheet .icon { margin-right:-12px }
+.sheet .entry { margin:16px 0 23px; padding-left:2px }
+.sheet .entry h3 { margin-bottom:5px }
+.sheet .entry .mini { margin-right:6px }
+.sheet .tag { font-size:13px; font-weight:500 }
+.radio { justify-content:space-between; height:52px; gap:12px }
+.radio .ico:first-child { color:#5f716b }
+.radio.checked .ico { color:var(--green) }
+.radio.checked { font-weight:550 }
+.primary { height:50px; padding:0 18px; gap:7px; border-radius:25px; background:var(--green); color:white; justify-content:center; font-weight:550 }
+.sheet .primary { margin:18px 0 8px }
+.rule { border-top:1px solid var(--line) }
+.reader { background:#e8ebe9 }
+.paperbody { position:absolute; top:49px; left:0; width:100%; height:710px; padding:21px 25px;
+  background:white; color:#25292b; font:16px/1.87 "Songti SC","Noto Serif CJK SC",serif; text-align:justify }
+.paperhead { font:11px "PingFang SC",sans-serif; color:#646e70; border-bottom:1px solid #cdd2d1; padding:0 0 8px; margin-bottom:18px }
+.paperbody h2 { font:650 22px/1.4 "Songti SC",serif; margin-bottom:10px }
+.paperbody p { margin-bottom:12px }
+.paperbody .chart { width:100%; display:block; margin-top:12px }
+figcaption { text-align:center; color:#424f52; font-size:12px; margin:4px 0 14px; line-height:1.5 }
+figcaption span { font-family:system-ui; font-size:11px }
+.paperbody mark { background:#ffea96; color:inherit; padding:2px 0 }
+.paperbody mark.select { background:#b9e5d9; position:relative }
+.select:before,.select:after { position:absolute; content:""; width:12px; height:12px; background:var(--green); border-radius:50% 50% 50% 0 }
+.select:before { top:-12px; left:-11px; transform:rotate(180deg) }
+.select:after { right:-11px; bottom:-12px }
+.quote-tools { background:#213432; position:absolute; color:white; top:371px; left:29px;
+  height:50px; border-radius:8px; box-shadow:0 4px 14px #142c2938; justify-content:space-evenly; width:302px }
+.quote-tools .action { color:white; font-size:14px; padding:0 8px; gap:5px }
+.quote-tools .icon { width:48px }
+.editor h4 { margin-top:16px }
+.quote { font-size:15px; line-height:1.7; border-left:3px solid #eab542; padding:0 0 0 12px; margin:10px 0 15px; color:#44504c }
+.editor .input { font-size:17px; line-height:1.7; min-height:95px }
+.editor .input:after { content:""; display:inline-block; vertical-align:text-bottom; height:21px; width:2px; background:var(--green) }
+.editor .line:last-of-type { padding:10px 0 }
+.tools { position:absolute; padding:0 8px; top:36px; left:0; right:0; background:white; height:56px; border-bottom:1px solid var(--line) }
+.reader.chrome .status,.reader.chrome .base { background:white }
+.reader.chrome .paperbody { top:92px }
+.tools h3 { font-size:16px; font-weight:550 }
+.rail { display:flex; height:68px; justify-content:space-around; align-items:center; border-top:1px solid var(--line); padding-top:4px }
+.rail span { display:flex; align-items:center; gap:3px; flex-direction:column; font-size:12px; min-width:64px }
+.labels { padding:6px 20px 14px; gap:18px; font-size:14px; color:#45645e; font-weight:500 }
+.labels .line { gap:4px }
+.notecard { margin:0 20px; border-top:1px solid var(--line); padding:18px 0 9px }
+.notecard h4 { margin-bottom:9px; display:flex; align-items:center; gap:5px }
+.notecard .quote { margin:8px 0 6px; font-size:14px; color:#52605e }
+.notecard p { font-size:16px; line-height:1.65; font-weight:500 }
+.notecard .icon { margin-right:-12px; color:var(--gray) }
+.notecard .action { font-size:14px }
+.look { padding:12px 16px 7px 20px; border-top:1px solid var(--line) }
+.look .primary { font-size:14px; height:48px }
+.look b { font-size:15px; font-weight:550 }
+.look .meta { margin-top:3px }
+@media (max-width:1175px) {
+  .board { flex-wrap:wrap; max-width:100%; padding:16px }
+}
+@media (max-width:399px) {
+  .board { padding:10px 0; gap:16px }
+  .phone { border-radius:0 }
+}
+@media (max-width:359px) {
+  .phone { zoom:.86 }
+}

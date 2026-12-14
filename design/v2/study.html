@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>阅构 v2.0 · 手机界面讨论稿</title>
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+<!-- Static artboards, not an interactive reader. Illustrative text and data. -->
+<!-- Icons: lucide-static 1.91.0
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<svg aria-hidden="true" width="0" height="0" style="position:absolute" xmlns="http://www.w3.org/2000/svg">
+<symbol id="search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" /><circle cx="11" cy="11" r="8" /></symbol>
+<symbol id="settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /><circle cx="12" cy="12" r="3" /></symbol>
+<symbol id="arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" /><path d="M19 12H5" /></symbol>
+<symbol id="chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+<symbol id="chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+<symbol id="list-filter" viewBox="0 0 24 24"><path d="M2 5h20" /><path d="M6 12h12" /><path d="M9 19h6" /></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+<symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></symbol>
+<symbol id="circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><path d="m16 9-5.5 5.5L8 12" /></symbol>
+<symbol id="circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /></symbol>
+<symbol id="library" viewBox="0 0 24 24"><path d="m16 6 4 14" /><path d="M12 6v14" /><path d="M8 8v12" /><path d="M4 4v16" /></symbol>
+<symbol id="folders" viewBox="0 0 24 24"><path d="M20 5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h2.5a1.5 1.5 0 0 1 1.2.6l.6.8a1.5 1.5 0 0 0 1.2.6z" /><path d="M3 8.268a2 2 0 0 0-1 1.738V19a2 2 0 0 0 2 2h11a2 2 0 0 0 1.732-1" /></symbol>
+<symbol id="notebook-pen" viewBox="0 0 24 24"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4" /><path d="M2 6h4" /><path d="M2 10h4" /><path d="M2 14h4" /><path d="M2 18h4" /><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z" /></symbol>
+<symbol id="bookmark" viewBox="0 0 24 24"><path d="M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z" /></symbol>
+<symbol id="highlighter" viewBox="0 0 24 24"><path d="m9 11-6 6v3h9l3-3" /><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" /></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+<symbol id="ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /><circle cx="5" cy="12" r="1" /></symbol>
+<symbol id="ellipsis-vertical" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1" /><circle cx="12" cy="5" r="1" /><circle cx="12" cy="19" r="1" /></symbol>
+<symbol id="link-2" viewBox="0 0 24 24"><path d="M9 17H7A5 5 0 0 1 7 7h2" /><path d="M15 7h2a5 5 0 1 1 0 10h-2" /><line x1="8" x2="16" y1="12" y2="12" /></symbol>
+<symbol id="arrow-up-right" viewBox="0 0 24 24"><path d="M7 7h10v10" /><path d="M7 17 17 7" /></symbol>
+<symbol id="battery-full" viewBox="0 0 24 24"><path d="M10 10v4" /><path d="M14 10v4" /><path d="M22 14v-4" /><path d="M6 10v4" /><rect x="2" y="6" width="16" height="12" rx="2" /></symbol>
+<symbol id="signal" viewBox="0 0 24 24"><path d="M2 20h.01" /><path d="M7 20v-4" /><path d="M12 20v-8" /><path d="M17 20V8" /><path d="M22 4v16" /></symbol>
+<symbol id="wifi" viewBox="0 0 24 24"><path d="M12 20h.01" /><path d="M2 8.82a15 15 0 0 1 20 0" /><path d="M5 12.859a10 10 0 0 1 14 0" /><path d="M8.5 16.429a5 5 0 0 1 7 0" /></symbol>
+<symbol id="list-tree" viewBox="0 0 24 24"><path d="M8 5h13" /><path d="M13 12h8" /><path d="M13 19h8" /><path d="M3 10a2 2 0 0 0 2 2h3" /><path d="M3 5v12a2 2 0 0 0 2 2h3" /></symbol>
+<symbol id="folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+<symbol id="folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></symbol>
+<symbol id="arrow-down-wide-narrow" viewBox="0 0 24 24"><path d="m3 16 4 4 4-4" /><path d="M7 20V4" /><path d="M11 4h10" /><path d="M11 8h7" /><path d="M11 12h4" /></symbol>
+<symbol id="square-pen" viewBox="0 0 24 24"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" /></symbol>
+</svg>
+<main></main>
+<script>
+  const svg=(name,size=22)=>`<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><use href="#${name}"></use></svg>`;
+  const icon=name=>`<div class="icon">${svg(name)}</div>`;
+  const spacer='<div class="spacer"></div>';
+  const status=`<div class="status">9:41${spacer}${svg('signal')}${svg('wifi')}${svg('battery-full')}</div>`;
+  const handle='<div class="handle"></div>';
+  const phone=(label,content,cls='')=>`<section class="phone ${cls}" role="img" aria-label="${label}">${status}${content}</section>`;
+  const nav=active=>`<div class="navigation base"><div class="nav">${['书架','分类','笔记'].map((t,i)=>`<div class="${i===active?'selected':''}"><i>${svg(['library','folders','notebook-pen'][i])}</i>${t}</div>`).join('')}</div>${handle}</div>`;
+  const menu=icon("ellipsis-vertical");
+  const bar=(title,right=icon('settings'))=>`<header><h1>${title}</h1>${icon('search')}${right}</header>`;
+  const add=`<div class="fab">${svg("plus",27)}</div>`;
+  const tabs=items=>`<div class="tabs">${items.map((label,i)=>`<span class="${i?'':'active'}">${label}</span>`).join('')}${spacer}${icon("arrow-down-wide-narrow")}</div>`;
+  const cover=large=>`<div class="mini ${large?'cover':'art'}">
+    <svg viewBox="0 0 88 118" xmlns="http://www.w3.org/2000/svg">
+      <rect width="88" height="118" fill="#113e3a"/>
+      <g fill="#f1fbf8" font-family="system-ui" font-size="13" font-weight="580">
+        <text x="9" y="24">Vector</text><text x="9" y="38">Search</text>
+        <text x="9" y="51" font-size="5" font-weight="400">SYSTEMS DESIGN</text>
+      </g>
+      <g fill="none" stroke-width=".8">${Array.from({length:21},(_,i)=>`<path d="M-2 ${61+i*3} C22 ${135+i*1.8} 59 ${19+i*3.3} 95 ${63+i*3.3}" stroke="${i===7?'#fdc552':'#64ccac'}"/>`).join('')}</g>
+      <rect width="3" height="118" fill="#0003"/>
+    </svg></div>`;
+  function thumb(type){
+    if(type==='book')return cover(false);
+    if(type==='link')return `<div class="mini link">${svg('link-2',21)}</div>`;
+    return `<div class="mini paper" style="--art:${type}">${'<i></i>'.repeat(7)}</div>`;
+  }
+  const row=([type,name,info])=>`<div class="row">${thumb(type)}<div class="spacer"><h3>${name}</h3><div class="meta">${info}${type==='link'?svg('arrow-up-right',14):''}</div></div>${menu}</div>`;
+  const files=[
+    ['#478aaa','图索引的构建与优化','PDF · 第 12 / 26 页'],
+    ['link','Kotlin 协程实践','仅链接 · kotlinlang.org'],
+    ['#c77c5d','大模型推理性能分析','PDF · 未读'],
+    ['#8c8eb8','实验记录 12.08','PDF · 第 3 / 8 页']
+  ];
+  const resume=`<div class="resume">${cover(true)}<div class="spacer">
+    <b class="line">继续阅读 ${svg('chevron-right',15)}</b>${menu}
+    <h2>向量检索系统设计</h2><div class="meta">PDF · 第 42 / 68 页</div><div class="progress"></div>
+  </div></div>`;
+  const shelf=bar('阅构')+resume+tabs(['全部','未分类','收藏'])+files.map(row).join('')+add+nav(0);
+  const dim='<div class="dim"></div>';
+  const grip='<div class="grip"></div>';
+  const topicNames=['向量检索','论文复现','Android 开发'];
+  const share=`${dim}<div class="sheet base">${grip}
+    <div class="line"><h2>存到阅构</h2>${spacer}${icon('x')}</div>
+    <div class="entry line">${thumb('link')}<div><h3>HNSW 参数调优指南</h3><div class="meta">仅链接 · example.org/hnsw</div></div></div>
+    <div class="line rule"><span class="tag">加入分类</span>${spacer}<div class="action">${svg('plus',17)}新建</div></div>
+    ${topicNames.map((t,i)=>`<div class="radio ${i===2?'':'checked'}">${svg('folder',21)}${t}${spacer}${svg(i===2?'circle':'circle-check')}</div>`).join('')}
+    <div class="primary">保存链接</div>${handle}
+  </div>`;
+  const topic=`<header class="back">${icon('arrow-left')}${spacer}${icon('search')}${menu}</header>
+    <div class="topic">${icon('folder-open')}<h1>向量检索</h1></div>
+    ${tabs(['资料 5','笔记 8'])}
+    ${[['link','HNSW 参数调优指南','仅链接 · example.org'],['book','向量检索系统设计','PDF · 第 42 / 68 页'],files[0],['#bd845f','近似最近邻搜索综述','PDF · 未读'],files[3]].map(row).join('')}
+    ${add}${nav(1)}`;
+  const board=(id,phones)=>`<div class="board" id="${id}">${phones.join('')}</div>`;
+  const collect=board('collect',[phone('书架',shelf),phone('保存链接并加入两个分类',shelf+share),phone('分类内的资料',topic)]);
+  const quote="召回率的提升逐渐趋于平缓。";
+  const body="复现实验时把候选集设为 64 和 128，对比延迟与召回率。";
+  const chart=`<svg class="chart" viewBox="0 0 318 145" font-family="system-ui" font-size="10" fill="#485258">
+    ${[0,1,2,3].map((n)=>`<text x="0" y="${16+34*n}">${100-10*n}%</text><path d="M34 ${12+34*n} H304" stroke="#dce2e3"/>`).join('')}
+    <path d="M34 12 V114 H304" stroke="#8e9c9b" fill="none"/>
+    <path d="M35 105 L89 71 L143 39 L197 24 L251 19 L304 17 V114 H35Z" fill="#e2f3ef" opacity=".78"/>
+    <path d="M35 111 L89 91 L143 62 L197 45 L251 33 L304 28" stroke="#b96b3d" stroke-width="2" fill="none" stroke-dasharray="5 3"/>
+    <path d="M35 105 L89 71 L143 39 L197 24 L251 19 L304 17" stroke="#057967" stroke-width="2.2" fill="none"/>
+    ${[105,71,39,24,19,17].map((y,n)=>`<circle cx="${35+n*53.8}" cy="${y}" r="3" fill="#057967"/><text x="${35+n*53.8}" y="131" text-anchor="middle">${8*2**n}</text>`).join('')}
+    <path d="M178 76 H198" stroke="#057967" stroke-width="2"/><text x="204" y="80">M = 32</text>
+    <path d="M178 93 H198" stroke="#b96b3d" stroke-width="2" stroke-dasharray="5 3"/><text x="204" y="97">M = 16</text>
+  </svg>`;
+  const page=state=>`<div class="paperbody">
+    <div class="paperhead">向量检索系统设计${spacer}07</div>
+    <h2>2.3　候选集与召回率</h2>
+    <p>在分层图索引中，查询从稀疏的上层开始，逐步下降到最底层。每次扩大候选集，都有机会找到距离更近的向量。</p>
+    ${chart}<figcaption>图 3　不同候选集大小下的召回率 <span>Recall@10</span></figcaption>
+    <p>在相同的数据集上，随着候选集增大，<br>${state?`<mark class="${state}">${quote}</mark>`:quote}当候选数从 64 增加到 128 时，额外的距离计算也会带来更高的尾部延迟。</p>
+    <p>实际部署时，应在固定的延迟预算下比较不同图索引的表现。</p>
+  </div>`;
+  const editor=`${dim}<div class="editor sheet base">${grip}
+    <div class="line"><h2>个人笔记</h2>${spacer}<div class="action">完成</div></div>
+    <h4>向量检索系统设计 · PDF 第 7 页</h4>
+    <div class="quote">${quote}</div><div class="input">${body}</div>
+    <div class="line rule"><div class="action" style="font-size:13px">${svg('check',17)}已存本机</div>${spacer}${menu}</div>${handle}
+  </div>`;
+  const readingbar=`<div class="tools">${icon('arrow-left')}<h3>向量检索系统设计</h3>${spacer}${icon('bookmark')}${menu}</div>`;
+  const rail=`<div class="base"><div class="rail">${['目录','搜索','记笔记','本书笔记'].map((name,i)=>`<span class="${i===2?'green':''}">${svg(['list-tree','search','square-pen','notebook-pen'][i])}${name}</span>`).join('')}</div>${handle}</div>`;
+  const actions=`<div class="quote-tools">${['复制','高亮','记笔记'].map((text,i)=>`<div class="action">${svg(['copy','highlighter','square-pen'][i],17)}${text}</div>`).join('')}${icon('ellipsis')}</div>`;
+  const read=board('read',[
+    phone('轻点正文唤出工具',page('')+readingbar+rail,'reader chrome'),
+    phone('沉浸阅读时选文',page('select')+actions+`<div class="base">${handle}</div>`,'reader'),
+    phone('保存到本机的个人笔记',page('marked')+editor,'reader')
+  ]);
+  const note=([book,content,excerpt,date])=>`<div class="notecard">
+    <h4>${book}${spacer}${date}</h4><p>${content}</p><div class="quote">${excerpt}</div>
+    <div class="line"><div class="action">查看原文${svg('chevron-right',16)}</div>${spacer}${icon('copy')}${menu}</div>
+  </div>`;
+  const notes=bar('笔记',icon('list-filter'))+`<div class="labels line"><div class="line">${svg('folder-open',18)}向量检索${svg('chevron-down',16)}</div>${spacer}8 条</div>`+[
+    ['向量检索系统设计 · PDF 第 7 页',body,quote,'昨天'],
+    ['图索引的构建与优化 · PDF 第 12 页','核对一下原始论文中构图参数的取值。','构图时保留更多邻居，有利于提高搜索质量。','12 月 10 日'],
+    ['实验记录 12.08 · PDF 第 3 页','对照组要补一次低内存设备的结果。','固定批大小，记录三次运行的中位数。','12 月 8 日']
+  ].map(note).join('')+nav(2);
+  const lookup=`<div class="tools">${icon('arrow-left')}<h3>查看原文</h3>${spacer}<div class="meta">PDF 第 7 / 68 页</div>${menu}</div>
+    <div class="base"><div class="look"><div class="spacer"><b>临时查阅</b><div class="meta">续读仍在第 42 页</div></div><div class="primary">从这里继续读</div></div>${handle}</div>`;
+  const recall=board('recall',[phone('按分类回看笔记',notes),phone('查阅笔记原文，不移动续读位置',page('marked')+lookup,'reader chrome')]);
+  document.querySelector('main').innerHTML=collect+read+recall;
+</script>
+</body>
+</html>
