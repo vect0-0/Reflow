@@ -31,6 +31,8 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
       - name: Check Gradle distribution, wrapper and repositories
         run: |
           printf '%s  %s\n' 497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7 gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
@@ -89,6 +91,8 @@ jobs:
           name: apk-${{ github.sha }}-${{ github.run_id }}
           path: apks
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
       - run: bash tools/ci-emulator.sh ${{ matrix.api }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
