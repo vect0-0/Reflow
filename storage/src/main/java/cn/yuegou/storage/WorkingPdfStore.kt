@@ -19,7 +19,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 
 /** Revision zero is the imported source. Saved revisions keep their own immutable file. */
-data class WorkingPdf(val file: File, val revision: Long, val pages: Int)
+data class WorkingPdf(val file: File, val revision: Long, val pages: Int, val digest: String = "")
 
 /** Empty rects with a body denotes a whole-page note without a fabricated text anchor. */
 data class LegacyMark(val id: String, val page: Int, val rects: List<RectF>, val body: String?)
@@ -41,13 +41,13 @@ class WorkingPdfStore(context: Context) {
         val generatedName = Regex("saved-[0-9]+[.]pdf")
     }
 
-    private data class State(val revision: Long, val pages: Int, val asset: String?, val position: Int, val encrypted: Boolean)
+    private data class State(val revision: Long, val pages: Int, val asset: String?, val position: Int, val encrypted: Boolean, val digest: String)
 
     private fun state(db: SQLiteDatabase, id: String): State = db.rawQuery(
-        "SELECT revision,pages,working_asset,position,encrypted FROM books WHERE id=?", arrayOf(id)
+        "SELECT revision,pages,working_asset,position,encrypted,digest FROM books WHERE id=?", arrayOf(id)
     ).use { c ->
         if (!c.moveToFirst()) throw IOException("书架中找不到此文档")
-        State(c.getLong(0), c.getInt(1), c.getString(2), c.getInt(3), c.getInt(4) != 0)
+        State(c.getLong(0), c.getInt(1), c.getString(2), c.getInt(3), c.getInt(4) != 0, c.getString(5) ?: if (c.getLong(0) == 0L) id else "")
     }
 
     private fun directory(id: String): File {
@@ -58,7 +58,7 @@ class WorkingPdfStore(context: Context) {
     }
 
     fun current(book: Book): WorkingPdf = synchronized(LibraryCatalog.lock) {
-        if (book.readOnlyOriginal) return@synchronized WorkingPdf(library.file(book.id), 0, book.pages)
+        if (book.readOnlyOriginal) return@synchronized WorkingPdf(library.file(book.id), 0, book.pages, book.id)
         val s = state(catalog.readableDatabase, book.id)
         val file = if (s.revision == 0L) library.file(book.id) else {
             val dir = directory(book.id)
@@ -69,7 +69,7 @@ class WorkingPdfStore(context: Context) {
         }
         if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) throw IOException("本地副本不存在，请重新导入")
         if (s.revision > 0L) pinned.add(file)
-        WorkingPdf(file, s.revision, s.pages)
+        WorkingPdf(file, s.revision, s.pages, s.digest)
     }
 
     /** Only after a validated reopen and under the same lock as publication. If the
@@ -167,7 +167,7 @@ class WorkingPdfStore(context: Context) {
      * old ordinal or null for another source. The supplied stage is consumed after any attempt. */
     suspend fun publish(book: Book, expected: Long, staged: File, pages: Int, changes: List<AnnotationChange>, pageMap: List<Int?>,
                         workspace: WorkspaceAnnotations? = null, position: Int? = null,
-                        addedBookmarks: Set<Int> = emptySet()): WorkingPdf = withContext(Dispatchers.IO) {
+                        addedBookmarks: Set<Int> = emptySet(), rotations: List<Int> = emptyList()): WorkingPdf = withContext(Dispatchers.IO) {
         check(!book.readOnlyOriginal) { "已保存的修订不可用，原件只能阅读" }
         val dir = directory(book.id)
         require(staged.parentFile?.canonicalFile == dir && staged.name.startsWith("stage-") && staged.name.endsWith(".tmp") &&
@@ -179,6 +179,8 @@ class WorkingPdfStore(context: Context) {
             check(!baseline.encrypted) { "加密 PDF 不支持保存解密工作副本" }
             check(baseline.revision == expected) { "工作版本已更改，请重新打开" }
             val mapping = RevisionPageMap(baseline.pages, pages, pageMap.toList())
+            val turns = rotations.toList()
+            require(turns.isEmpty() || turns.size == pages && turns.all { it % 90 == 0 }) { "页面旋转无效" }
             val batch = changes.map { it.snapshot() }
             // Copy before validation: a caller keeping a writable stage descriptor cannot mutate
             // a validated revision. No published filename (including an older revision) is reused.
@@ -186,6 +188,7 @@ class WorkingPdfStore(context: Context) {
                 File.createTempFile("saved-", ".pdf", dir).also { pinned.add(it) }
             }
             candidate = asset
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
             staged.inputStream().use { input -> asset.outputStream().use { output ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
@@ -193,9 +196,11 @@ class WorkingPdfStore(context: Context) {
                     val n = input.read(buffer)
                     if (n < 0) break
                     output.write(buffer, 0, n)
+                    digest.update(buffer, 0, n)
                 }
                 output.fd.sync()
             } }
+            val hash = digest.hex()
             validateGenerated(asset, pages) { ensureActive() }
             synchronized(LibraryCatalog.lock) {
                 check(asset.isFile) { "工作副本已移除" }
@@ -224,12 +229,20 @@ class WorkingPdfStore(context: Context) {
                         db.delete("highlights", "book_id=?", arrayOf(book.id))
                         db.delete("page_notes", "book_id=?", arrayOf(book.id))
                     }
-                    db.execSQL("UPDATE books SET revision=?,working_asset=?,pages=?,position=? WHERE id=?",
-                        arrayOf(next,asset.name,pages,position ?: mapping.progress(s.position),book.id))
+                    val target = position ?: mapping.progress(s.position)
+                    val anchor = db.positionFor(book.copy(revision = expected))
+                    db.delete("pdf_positions", "book_id=?", arrayOf(book.id))
+                    db.execSQL("""UPDATE books SET revision=?,working_asset=?,pages=?,position=?,
+                        digest=?,local_length=?,local_modified=? WHERE id=?""",
+                        arrayOf(next, asset.name, pages, target, hash, asset.length(), asset.lastModified(), book.id))
+                    if (anchor != null && mapping.previous[target - 1] == s.position) {
+                        db.savePosition(book.copy(revision = next, pages = pages),
+                            anchor.copy(page = target).rotated(turns.getOrNull(target - 1) ?: 0))
+                    }
                     ensureActive()
                 }
                 committed = true
-                WorkingPdf(asset, next, pages)
+                WorkingPdf(asset, next, pages, hash)
             }
         } finally {
             if (!committed) candidate?.let {

@@ -4,6 +4,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TextDocumentTest {
+    @Test fun spansLongLineFragmentsAndMapsInlineMarkdownBackToSource() {
+        val rows = listOf(ReadLine("零甲",continues=true),ReadLine("乙丙"),TextDocument.markdown("## **丁**戊"))
+        val doc = TextDocument(3) { rows[it-1] }
+        assertEquals("丁戊",doc[3].text)
+        assertEquals(5,doc[3].source(0))
+        assertEquals(6,doc[3].source(1,true))
+        assertEquals(8,doc[3].source(1))
+        val cross = doc.search("甲乙丙\n丁").single()
+        assertEquals(TextLocation(1,1,6,3),cross)
+        assertEquals("甲乙丙\n丁",doc.selection(cross))
+        assertEquals("丁戊",doc.selection(doc.search("丁戊").single()))
+        assertEquals("甲乙",doc.selection(doc.search("甲乙").single()))
+    }
+
+    @Test fun incrementalAndCancellable() {
+        var visited = 0
+        val doc = TextDocument(200000) { visited++; ReadLine("AAAA") }
+        assertEquals(3,doc.matches("AA").take(3).count())
+        assertEquals(1,visited)
+        assertThrows(InterruptedException::class.java) {
+            doc.matches("no match") { if (visited > 20) throw InterruptedException() }.count()
+        }
+        assertEquals(21,visited)
+    }
+    @Test fun readsAfterHundredThousandLines() {
+        val text = "ok\n".repeat(100_001) + "end"
+        assertEquals("end", TextDocument.open(text,false)[100_002].text)
+    }
+
     @Test fun markdownRetainsSourceCoordinatesAndRepeatedOccurrences() {
         val doc = TextDocument.open("# 对比延迟\n\n- hello C++ C++\n\n~~~kt\n  val x = 1\n~~~", true)
         assertEquals("对比延迟", doc[1].text)

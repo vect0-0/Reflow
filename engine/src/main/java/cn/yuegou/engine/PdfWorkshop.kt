@@ -10,27 +10,12 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
-/** Full PDF field name, accessible label, current value and (for choices) export values. */
-data class FormFieldInfo(val name: String, val label: String, val value: String, val options: List<String>, val kind: String,
-                         val labels: List<String> = options)
-
 /** One-based source page and additional clockwise rotation in multiples of 90 degrees. */
 data class Sheet(val file: File, val page: Int, val rotation: Int = 0)
 
-/** Displayed CropBox coordinates, (0,0) at top left. Rotation is clockwise about the box center.
- * Stroke coordinates are fractions of this object's unrotated width and height. */
-data class PageAddition(
-    val page: Int, val kind: String, val x: Float, val y: Float, val width: Float, val height: Float,
-    val rotation: Int = 0, val text: String = "", val image: File? = null,
-    val lines: List<List<Pair<Float, Float>>> = emptyList()
-)
-
 /** Blocking file operations. Publish to a separate output in an existing writable directory. */
 object PdfWorkshop {
-    fun fields(ctx: Context, input: File): List<FormFieldInfo> = openWorkshopDocument(ctx, input).use { document ->
-        require(!document.isEncrypted || document.currentAccessPermission.canExtractContent()) { "加密 PDF 不允许读取字段" }
-        workshopFields(document).map { it.info }
-    }
+    fun validateSource(ctx: Context, input: File) = openWorkshopDocument(ctx, input).use(::checkWorkshopRewrite)
 
     fun assemble(ctx: Context, pages: List<Sheet>, output: File) {
         require(pages.isNotEmpty()) { "请至少保留一页" }
@@ -41,21 +26,6 @@ object PdfWorkshop {
         publishCopy(output, sheets.map { it.file }.toSet()) { staged -> assembleWorkshop(ctx.cacheDir, sheets, staged) }
     }
 
-    fun decorate(ctx: Context, input: File, output: File, fieldValues: Map<String, String>, objects: List<PageAddition>) {
-        val sources = buildSet { add(input); objects.mapNotNullTo(this) { it.image } }
-        publishCopy(output, sources) { staged ->
-            openWorkshopDocument(ctx, input).use { doc ->
-                checkWorkshopRewrite(doc)
-                if (fieldValues.isNotEmpty()) fillWorkshopFields(doc, fieldValues)
-                prepareWorkshopAppearances(doc)
-                for ((pageNumber, additions) in objects.groupBy { it.page }) {
-                    require(pageNumber in 1..doc.numberOfPages) { "添加对象的页码越界：$pageNumber" }
-                    appendWorkshopObjects(doc, doc.getPage(pageNumber - 1), additions)
-                }
-                doc.save(staged)
-            }
-        }
-    }
 }
 
 internal fun openWorkshopDocument(ctx: Context, input: File): PDDocument {
@@ -65,7 +35,7 @@ internal fun openWorkshopDocument(ctx: Context, input: File): PDDocument {
 
 internal fun openWorkshopDocument(cacheDir: File, input: File): PDDocument {
     return try {
-        val memory = MemoryUsageSetting.setupMixed(16L * 1024 * 1024).setTempDir(cacheDir)
+        val memory = MemoryUsageSetting.setupMainMemoryOnly(16L * 1024 * 1024)
         PDDocument.load(input, memory)
     } catch (e: InvalidPasswordException) {
         throw IllegalArgumentException("无法打开需要密码的加密 PDF", e)

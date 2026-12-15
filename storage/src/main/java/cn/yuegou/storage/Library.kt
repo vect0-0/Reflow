@@ -21,7 +21,7 @@ import kotlinx.coroutines.runInterruptible
 /** 页码从 1 开始，与书架显示和阅读器跳页保持一致。 */
 data class BookSource(val id: String, val name: String, val modifiedAt: Long?)
 
-enum class BookFormat { PDF, MARKDOWN, TXT, LINK }
+enum class BookFormat { PDF, MARKDOWN, TXT, LINK, WEB }
 
 data class Topic(val id: String, val name: String)
 
@@ -32,7 +32,8 @@ data class Book(val id: String, val name: String, val page: Int, val pages: Int,
     val readOnlyOriginal: Boolean = false, val revision: Long = 0,
     val itemId: String = id, val format: BookFormat = BookFormat.PDF, val url: String? = null,
     val topicIds: Set<String> = emptySet(), val encoding: String = "UTF-8",
-    val offset: Int = 0, val added: Long = 0) {
+    val offset: Int = 0, val added: Long = 0, val missing: List<String> = emptyList(),
+    val digest: String = id) {
     val lastOpened: Long get() = opened
 }
 
@@ -44,15 +45,38 @@ class Library(context: Context) {
 
     fun file(id: String): File {
         require(idPattern.matches(id)) { "无效的文档编号" }
-        return File(directory, "$id.txt").takeIf { it.isFile } ?: File(directory, "$id.pdf")
+        val text = File(directory, "$id.txt")
+        if (text.isFile) return text
+        val pdf = File(directory, "$id.pdf")
+        if (pdf.isFile) return pdf
+        return db.readableDatabase.rawQuery("SELECT folder FROM snapshots WHERE book_id=?", arrayOf(id)).use { c ->
+            if (c.moveToFirst()) snapshotBody(app, id, c.getString(0)) else pdf
+        }
+    }
+
+    fun file(book: Book): File = synchronized(catalogLock) {
+        require(idPattern.matches(book.id)) { "无效的文档编号" }
+        if (book.format != BookFormat.WEB) return@synchronized file(book.id)
+        db.readableDatabase.rawQuery("""SELECT s.folder FROM snapshots s JOIN books b ON s.book_id=b.id
+            WHERE b.id=? AND b.revision=?""", arrayOf(book.id, book.revision.toString())).use { c ->
+            check(c.moveToFirst()) { "快照已更新或移除，请重新打开" }
+            snapshotBody(app, book.id, c.getString(0))
+        }
     }
 
     fun list(): List<Book> = synchronized(catalogLock) {
+        reclaimSnapshots()
         val pending = db.readableDatabase.rawQuery(
             "SELECT book_id FROM pending_cleanup WHERE NOT EXISTS (SELECT 1 FROM books WHERE id=book_id)", null
         ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
         pending.forEach { cleanup(it) }
         books(null)
+    }
+
+    private fun reclaimSnapshots() {
+        if (snapshotsChecked) return
+        db.writableDatabase.reclaimReplacedSnapshots(app)
+        snapshotsChecked = true
     }
 
     private fun books(id: String?): List<Book> {
@@ -69,8 +93,8 @@ class Library(context: Context) {
         }
         val filter = if (id == null) "" else "WHERE COALESCE(i.book_id,i.item_id)=?"
         return sql.rawQuery("""SELECT COALESCE(i.book_id,i.item_id),i.title,b.pages,b.encrypted,b.opened,
-            b.opened_at,b.position,b.revision,i.item_id,i.url,i.added,b.format,b.encoding,b.text_offset
-            FROM items i LEFT JOIN books b ON b.id=i.book_id $filter
+            b.opened_at,b.position,b.revision,i.item_id,i.url,i.added,b.format,b.encoding,b.text_offset,b.digest,s.missing
+            FROM items i LEFT JOIN books b ON b.id=i.book_id LEFT JOIN snapshots s ON s.book_id=b.id $filter
             ORDER BY COALESCE(b.opened,0) DESC,i.added DESC,i.item_id""",args).use { c -> buildList {
             while(c.moveToNext()) {
                 val key = c.getString(0); val pages = c.getInt(2).coerceAtLeast(1); val links = sources[key].orEmpty()
@@ -79,10 +103,24 @@ class Library(context: Context) {
                     if(c.isNull(5)) null else c.getLong(5),links.mapNotNull { it.modifiedAt }.maxOrNull(),links,
                     revision = c.getLong(7), itemId = itemId, url = c.getString(9), added = c.getLong(10),
                     format = if (c.isNull(11)) BookFormat.LINK else BookFormat.valueOf(c.getString(11)),
-                    encoding = c.getString(12) ?: "UTF-8", offset = c.getInt(13), topicIds = topics[itemId].orEmpty()))
+                    encoding = c.getString(12) ?: "UTF-8", offset = c.getInt(13), topicIds = topics[itemId].orEmpty(),
+                    digest = c.getString(14) ?: key, missing = c.getString(15)?.let(::missingItems).orEmpty()))
             }
         } }
     }
+
+    fun setFavorite(id: String, favorite: Boolean) = synchronized(catalogLock) {
+        val sql = db.writableDatabase
+        if (favorite) sql.execSQL("""INSERT OR REPLACE INTO item_flags(id,hidden,favorite)
+            SELECT COALESCE(book_id,item_id),0,1 FROM items WHERE COALESCE(book_id,item_id)=?""", arrayOf(id))
+        else sql.delete("item_flags", "id=?", arrayOf(id))
+        Unit
+    }
+
+    fun favoriteIds(): Set<String> =
+        db.readableDatabase.rawQuery("SELECT id FROM item_flags WHERE favorite=1", null).use { c ->
+            buildSet { while (c.moveToNext()) add(c.getString(0)) }
+        }
 
     fun topics(): List<Topic> = db.readableDatabase.rawQuery("SELECT id,name FROM topics ORDER BY rowid",null).use { c ->
         buildList { while (c.moveToNext()) add(Topic(c.getString(0), c.getString(1))) }
@@ -167,16 +205,70 @@ class Library(context: Context) {
         }
     }
 
+    /** 仅接收已主动下载的本地文件。原链接、分类、收藏和正在阅读的旧版在提交前不变。 */
+    fun publishSnapshot(link: Book, staged: File, missing: List<String>): Book {
+        require(link.url != null && (link.format == BookFormat.LINK || link.format == BookFormat.WEB))
+        val candidate = SnapshotCandidate(app, link, staged)
+        val missingJson = org.json.JSONArray(missing.distinct()).toString()
+        require(missingJson.length < 128 * 1024) { "缺失资源清单过长" }
+        var committed = false
+        try {
+            candidate.prepare(staged)
+            TextIndex.open(candidate.body, "UTF-8", app.cacheDir, candidate.digest, true).use { index ->
+                if ((1..index.size).none { index[it].text.isNotBlank() }) throw IOException("未找到可读正文")
+                synchronized(catalogLock) {
+                    val sql = db.writableDatabase
+                    reclaimSnapshots()
+                    val current = books(link.id).singleOrNull()
+                    check(current != null && current.itemId == link.itemId && current.url == link.url &&
+                        current.revision == link.revision && current.format == link.format) { "链接已移除或更新，请重试" }
+                    val result = sql.transaction {
+                        val id = candidate.id
+                        if (link.format == BookFormat.LINK) {
+                            save(id, current.name, index.size, false, BookFormat.WEB, index.encoding)
+                            sql.execSQL("UPDATE items SET book_id=? WHERE item_id=?", arrayOf(id, current.itemId))
+                            sql.transferFavorite(current.itemId, id)
+                            sql.delete("item_flags", "id=?", arrayOf(current.itemId))
+                        } else {
+                            val next = Math.addExact(current.revision, 1L)
+                            val (page, offset) = if (current.digest == candidate.digest && current.pages == index.size) {
+                                sql.execSQL("UPDATE personal_notes SET revision=?,version=version+1 WHERE book_id=?",
+                                    arrayOf(next, id))
+                                current.page to current.offset
+                            } else textIndex(current).use { before -> sql.remapText(current, before, index, next) }
+                            sql.execSQL("""UPDATE books SET revision=?,pages=?,position=?,text_offset=? WHERE id=?""",
+                                arrayOf(next, index.size, page, offset, id))
+                        }
+                        sql.recordValidation(id, candidate.digest, candidate.body)
+                        sql.execSQL("""INSERT INTO retired_snapshots(book_id,folder)
+                            SELECT book_id,folder FROM snapshots WHERE book_id=?""", arrayOf(id))
+                        sql.execSQL("INSERT OR REPLACE INTO snapshots(book_id,folder,missing) VALUES(?,?,?)",
+                            arrayOf(id, candidate.folder, missingJson))
+                        val published = books(id).single()
+                        checkInterrupted()
+                        published
+                    }
+                    committed = true
+                    return result
+                }
+            }
+        } finally {
+            if (!committed) candidate.discard()
+        }
+    }
+
     suspend fun importPdf(uri: Uri, password: CharArray? = null): Book =
         collect(uri, password, pdfOnly = true)
 
     suspend fun collect(uri: Uri, password: CharArray? = null, linkItemId: String? = null,
                         merge: Boolean = false, encoding: String? = null, topicIds: Set<String> = emptySet(),
-                        title: String? = null, pdfOnly: Boolean = false): Book {
+                        title: String? = null, pdfOnly: Boolean = false, expectedMergeId: String? = null): Book {
         val task = currentCoroutineContext()
         task.ensureActive()
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException("无法创建本地书架目录")
         val tmp = localWrite { File.createTempFile("import-", ".part", directory) }
+        var previous: TextIndex? = null
+        var prepared: TextIndex? = null
         try {
             val name = displayName(uri)
             val modified = sourceModified(uri)
@@ -206,16 +298,28 @@ class Library(context: Context) {
                         }
                     }
                 }
-                digest.digest().joinToString("") { "%02x".format(it) }
+                digest.hex()
             }
             task.ensureActive()
             val mime = if (!pdfOnly && uri.scheme == "content") runCatching { resolver.getType(uri) }.getOrNull() else null
             val format = if (pdfOnly || tmp.hasPdfHeader()) BookFormat.PDF else candidateFormat(name, mime) ?: BookFormat.PDF
-            val decoded = if (format == BookFormat.PDF) null else tmp.readDocument(encoding)
-            val (count, encrypted) = if (decoded == null) validate(tmp, password) else decoded.lines to false
+            val existing = if (format == BookFormat.PDF) null else synchronized(catalogLock) { books(hash).firstOrNull() }
+            val reliable = if (format == BookFormat.PDF) 0 else runInterruptible(Dispatchers.IO) {
+                // Both indexes describe the same verified bytes. Rebuild outside the catalog transaction.
+                val markdown = (existing?.format ?: format) == BookFormat.MARKDOWN
+                prepared = TextIndex.open(tmp, encoding ?: existing?.encoding, app.cacheDir, hash, markdown)
+                if (existing != null && existing.encoding != prepared?.encoding) {
+                    previous = TextIndex.open(tmp, existing.encoding, app.cacheDir, hash, markdown)
+                }
+                if (existing == null) 0 else requireNotNull(previous ?: prepared).reliableThrough(existing.pages)
+            }
+            val decoded = prepared
+            val (count, encrypted) = if (decoded == null) validate(tmp, password) else decoded.size to false
             synchronized(catalogLock) {
                 task.ensureActive()
                 val old = books(hash).firstOrNull()
+                if (decoded != null && (old?.revision != existing?.revision || old?.encoding != existing?.encoding))
+                    throw IOException("资料版本已更改，请重新选择")
                 val target = File(directory, if ((old?.format ?: format) == BookFormat.PDF) "$hash.pdf" else "$hash.txt")
                 val sql = db.writableDatabase
                 val link = linkItemId?.let { key ->
@@ -224,14 +328,18 @@ class Library(context: Context) {
                 }
                 if (old != null && link != null) {
                     if (old.url != null) throw IOException("该文件已关联其他链接，已保留两份资料")
-                    if (!merge) throw LinkConflictException(old)
+                    if (!merge || expectedMergeId != old.id) throw LinkConflictException(old)
                 }
+                if (merge && expectedMergeId != hash) throw IOException("来源内容已更改，请重新确认")
                 if (old == null && db.readableDatabase.rawQuery("SELECT 1 FROM pending_cleanup WHERE book_id=?",arrayOf(hash)).use { it.moveToFirst() }) {
                     if (!cleanup(hash)) throw IOException("上次移除尚未清理完成，请稍后重试")
                 }
                 task.ensureActive()
-                // 以刚验证过的副本替换旧文件，也能修复丢失或损坏的本地副本。
-                localWrite { android.system.Os.rename(tmp.path, target.path) }
+                // 同内容不改写原件。即使发现意外占位文件，也须先验证，不能覆盖。
+                val created = !target.exists()
+                if (created) localWrite { java.nio.file.Files.move(tmp.toPath(), target.toPath()) }
+                else if (target.length() != tmp.length() || target.sha256() != hash)
+                    throw IOException("本地原件与记录不符，已保留文件，请先备份检查")
                 try {
                     sql.transaction {
                         val itemId = link?.itemId ?: old?.itemId ?: hash
@@ -243,6 +351,8 @@ class Library(context: Context) {
                                 sql.execSQL("INSERT INTO items(item_id,book_id,title,added) VALUES(?,?,?,?)",
                                     arrayOf<Any>(itemId,hash,label,System.currentTimeMillis()))
                             }
+                        } else if (decoded != null && old.format in setOf(BookFormat.TXT, BookFormat.MARKDOWN)) {
+                            sql.syncTextIndex(old, decoded, reliable, previous ?: decoded)
                         }
                         if (link != null) {
                             if (old != null) {
@@ -253,13 +363,14 @@ class Library(context: Context) {
                             sql.transferFavorite(itemId, hash)
                             sql.delete("item_flags","id=?",arrayOf(itemId))
                         }
+                        if (old == null || old.revision == 0L || old.format != BookFormat.PDF)
+                            sql.recordValidation(hash, hash, target)
                         sql.changeTopics(setOf(itemId),topicIds)
                         sql.execSQL("INSERT OR REPLACE INTO book_sources(id,book_id,name,modified,size) VALUES(?,?,?,?,?)",arrayOf<Any?>(sourceId,hash,name,modified,target.length()))
-                        sql.transferFavorite(sourceId,hash)
                         task.ensureActive()
                     }
                 } catch (e: Exception) {
-                    if (old == null) target.delete()
+                    if (created && old == null) target.delete()
                     throw e
                 }
                 return books(hash).single()
@@ -269,6 +380,8 @@ class Library(context: Context) {
             task.ensureActive()
             throw e
         } finally {
+            previous?.close()
+            prepared?.close()
             tmp.delete()
         }
     }
@@ -279,43 +392,154 @@ class Library(context: Context) {
         execSQL("UPDATE item_flags SET favorite=0 WHERE id=?",arrayOf(sourceId))
     }
 
-    fun text(book: Book): String {
-        require(book.format == BookFormat.MARKDOWN || book.format == BookFormat.TXT)
-        return file(book.id).readDocument(book.encoding).text
+    fun textIndex(book: Book): TextIndex {
+        require(book.format in setOf(BookFormat.TXT, BookFormat.MARKDOWN, BookFormat.WEB))
+        return TextIndex.open(file(book), book.encoding, app.cacheDir, book.digest, book.format != BookFormat.TXT)
     }
 
-    fun previewText(uri: Uri, encoding: String): String {
-        val bytes = source {
-            resolver.openInputStream(uri)?.use { it.readDocumentBytes() } ?: throw IOException("来源不可用")
+    private fun android.database.sqlite.SQLiteDatabase.syncTextIndex(old: Book, current: TextIndex, reliable: Int,
+                                                                     before: TextIndex = current) {
+        if (current.size == old.pages && current.encoding == old.encoding) return
+        val revision = old.revision + 1
+        run {
+            val stale = old.pages != before.size
+            fun map(page: Int, offset: Int) = if (page <= reliable) current.mapFrom(before, page, offset) else null
+            val position = map(old.page, old.offset) ?: (1 to 0)
+            for (note in notesFor(old.id)) {
+                if (note.revision != old.revision) continue
+                if (note.page == null) {
+                    execSQL("UPDATE personal_notes SET revision=?,version=version+1 WHERE book_id=? AND id=?",
+                        arrayOf<Any>(revision, old.id, note.id))
+                    continue
+                }
+                val start = map(note.page, note.start ?: 0)
+                val last = note.endPage ?: note.page
+                val end = note.end?.let { map(last, it) }
+                // Block-only records cannot represent an offset inside a merged block.
+                val valid = start != null && (if (note.start == null) start.second == 0 else (end != null &&
+                    before.selected(note.page to note.start, last to requireNotNull(note.end))?.let {
+                        it == current.selected(start, end) && (!stale || old.format != BookFormat.TXT || it == note.quote)
+                    } == true))
+                if (valid && start != null) {
+                    execSQL("""UPDATE personal_notes SET page=?,start=?,end_page=?,end=?,revision=?,version=version+1
+                        WHERE book_id=? AND id=?""", arrayOf<Any?>(start.first, note.start?.let { start.second },
+                        end?.first?.takeIf { it != start.first }, end?.second, revision, old.id, note.id))
+                } else {
+                    execSQL("""UPDATE personal_notes SET page=NULL,end_page=NULL,revision=?,version=version+1
+                        WHERE book_id=? AND id=?""", arrayOf<Any>(revision,old.id,note.id))
+                }
+            }
+            val bookmarks = rawQuery("SELECT page FROM bookmarks WHERE book_id=?", arrayOf(old.id)).use { rows ->
+                buildList { while (rows.moveToNext()) add(rows.getInt(0)) }
+            }
+            delete("bookmarks","book_id=?", arrayOf(old.id))
+            for (page in bookmarks) {
+                val dest = map(page, 0)
+                if (dest != null && dest.second == 0) execSQL("INSERT INTO bookmarks(book_id,page) VALUES(?,?)",
+                    arrayOf<Any>(old.id, dest.first))
+                else execSQL("INSERT OR IGNORE INTO unmapped_bookmarks(book_id,revision,page) VALUES(?,?,?)",
+                    arrayOf<Any>(old.id, old.revision, page))
+            }
+            execSQL("""UPDATE books SET pages=?,encoding=?,position=?,text_offset=?,revision=?
+                WHERE id=? AND revision=?""",arrayOf<Any>(current.size,current.encoding,position.first,
+                position.second,revision,old.id,old.revision))
         }
-        return decodeDocument(bytes,encoding).text.take(1024)
     }
 
-    fun reopen(id: String, password: CharArray? = null): Book = synchronized(catalogLock) {
+    fun previewText(uri: Uri, encoding: String): String = source {
+        resolver.openInputStream(uri)?.use { it.documentPreview(encoding) } ?: throw IOException("来源不可用")
+    }
+
+    private fun android.database.sqlite.SQLiteDatabase.recordValidation(id: String, digest: String, file: File) {
+        execSQL("UPDATE books SET digest=?,local_length=?,local_modified=? WHERE id=?",
+            arrayOf(digest, file.length(), file.lastModified(), id))
+    }
+
+    private fun unchanged(book: Book, file: File): Boolean =
+        db.readableDatabase.rawQuery("""SELECT local_length,local_modified,digest FROM books
+            WHERE id=? AND revision=?""", arrayOf(book.id, book.revision.toString())).use { c ->
+            c.moveToFirst() && c.getString(2) == book.digest && file.length() == c.getLong(0) &&
+                file.lastModified() == c.getLong(1) && file.isFile
+        }
+
+    fun reopen(id: String, password: CharArray? = null): Book {
+        val book = validated(id,password)
+        if (book.format == BookFormat.PDF) return book
+        if (TextIndex.matchesCount(file(book), book.encoding, app.cacheDir, book.digest,
+                book.format != BookFormat.TXT, book.pages)) return book
+        // Rebuilding after cache eviction can be expensive. Do not hold the catalog lock during it.
+        textIndex(book).use { rebuilt ->
+            if (rebuilt.size == book.pages) return book
+            val reliable = rebuilt.reliableThrough(book.pages)
+            return synchronized(catalogLock) {
+                val latest = books(id).singleOrNull() ?: throw IOException("书架中找不到此文档")
+                check(latest.revision == book.revision && latest.digest == book.digest) { "资料版本已更改，请重新打开" }
+                val sql = db.writableDatabase
+                sql.transaction { sql.syncTextIndex(latest, rebuilt, reliable) }
+                books(id).single()
+            }
+        }
+    }
+
+    private fun validated(id: String, password: CharArray?): Book = synchronized(catalogLock) {
         val book = books(id).firstOrNull() ?: throw IOException("书架中找不到此文档")
         if (book.format == BookFormat.LINK) throw IOException("尚未关联本地资料")
         if (book.format != BookFormat.PDF) {
-            if (!file(id).isFile) throw IOException("本地副本不存在，请重新导入")
+            val local = file(book)
+            if (!local.isFile) throw IOException("本地副本不存在，请重新导入")
+            if (!unchanged(book, local)) {
+                if (local.sha256() != book.digest) throw IOException("本地副本与记录不一致，请检查")
+                db.writableDatabase.recordValidation(id, book.digest, local)
+            }
             return@synchronized book
         }
         try {
             val store = WorkingPdfStore(app)
             val working = store.current(book)
-            val (count, encrypted) = validate(working.file, password)
-            if (count != book.pages || encrypted != book.encrypted) throw IOException("本地副本与记录不一致")
+            val cached = unchanged(book, working.file)
+            if (!cached || book.encrypted) {
+                val (count, encrypted) = validate(working.file, password)
+                if (count != book.pages || encrypted != book.encrypted) throw IOException("本地副本与记录不一致")
+            }
+            val hash = if (cached) book.digest else working.file.sha256().also {
+                if (working.digest.isNotEmpty() && it != working.digest) throw IOException("本地副本与记录不一致")
+                db.writableDatabase.recordValidation(id, it, working.file)
+            }
             store.reclaimAfterValidation(working)
-            book
+            book.copy(digest = hash)
         } catch (e: IOException) {
             if (book.revision == 0L || book.encrypted) throw e
             val original = file(id)
             if (!original.isFile) throw IOException("已保存的修订和原件均不可用，请重新导入原件", e)
             val (count, encrypted) = validate(original, password)
             if (encrypted) throw e
-            book.copy(pages = count, page = 1, readOnlyOriginal = true)
+            if (original.sha256() != book.id) throw IOException("导入原件与记录不一致")
+            book.copy(pages = count, page = 1, readOnlyOriginal = true, digest = book.id)
         }
     }
 
     /** Opening/validating is speculative. Only a displayed first frame commits recency. */
+    fun markOpened(book: Book) = synchronized(catalogLock) {
+        check(!book.readOnlyOriginal)
+        db.writableDatabase.compileStatement("""UPDATE books SET opened=(SELECT COALESCE(MAX(opened),0)+1 FROM books),
+            opened_at=? WHERE id=? AND revision=?""").use {
+            it.bindLong(1, System.currentTimeMillis())
+            it.bindString(2, book.id)
+            it.bindLong(3, book.revision)
+            check(it.executeUpdateDelete() == 1) { "资料版本已更改，请重新打开" }
+        }
+    }
+
+    fun pdfPosition(book: Book): PdfPosition? = db.readableDatabase.positionFor(book)
+
+    fun progress(book: Book, position: PdfPosition) = synchronized(catalogLock) {
+        db.writableDatabase.savePosition(book, position)
+    }
+
+    fun progress(book: Book, page: Int, offset: Int = 0) = synchronized(catalogLock) {
+        db.writableDatabase.advance(book, page, offset)
+    }
+
     fun markOpened(id: String) = synchronized(catalogLock) {
         db.writableDatabase.execSQL("""UPDATE books SET opened=(SELECT COALESCE(MAX(opened),0)+1 FROM books),
             opened_at=? WHERE id=?""", arrayOf<Any>(System.currentTimeMillis(), id))
@@ -348,6 +572,8 @@ class Library(context: Context) {
     private fun cleanup(id: String): Boolean = try {
         java.nio.file.Files.deleteIfExists(file(id).toPath())
         WorkingPdfStore(app).removeAssets(id)
+        check(removeSnapshotFiles(app, id))
+        File(app.cacheDir, "pdf-pages/$id").deleteRecursively()
         db.writableDatabase.delete("pending_cleanup", "book_id=?", arrayOf(id))
         true
     } catch (_: Exception) {
@@ -391,6 +617,16 @@ class Library(context: Context) {
     fun openReader(file: File, password: CharArray? = null): ParcelFileDescriptor =
         PasswordReader.open(app, file, password).first
 
+    fun openReader(book: Book, file: File, password: CharArray? = null): ParcelFileDescriptor {
+        require(book.format == BookFormat.PDF && !book.readOnlyOriginal)
+        val valid = synchronized(catalogLock) {
+            unchanged(book, file) && WorkingPdfStore(app).current(book).file == file
+        }
+        if (!valid) throw IOException("资料版本或文件已变更，请重新打开")
+        return if (book.encrypted) openReader(file, password)
+        else ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
     private fun validate(pdf: File, password: CharArray?): Pair<Int, Boolean> {
         try {
             val (descriptor, encrypted) = PasswordReader.open(app, pdf, password)
@@ -424,6 +660,7 @@ class Library(context: Context) {
     }
 
     private companion object {
+        var snapshotsChecked = false
         val catalogLock = LibraryCatalog.lock
         val idPattern = Regex("[0-9a-f]{64}")
     }

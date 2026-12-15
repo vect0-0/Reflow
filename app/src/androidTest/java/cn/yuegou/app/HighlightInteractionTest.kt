@@ -12,6 +12,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import cn.yuegou.engine.ContentRect
@@ -39,20 +40,21 @@ class HighlightInteractionTest {
     private fun <T : Any> await(message: String, probe: () -> T?): T {
         val end = SystemClock.elapsedRealtime() + timeout
         do { probe()?.let { return it }; SystemClock.sleep(60) } while (SystemClock.elapsedRealtime() < end)
-        throw AssertionError(message)
+        throw AssertionError("$message; foreground=${device.currentPackageName}; UI=" + device.findObjects(By.clickable(true)).mapNotNull { it.text ?: it.contentDescription }.take(20))
     }
 
     private fun click(label: String) = requireNotNull(device.wait(Until.findObject(By.text(label)), timeout)) {
-        "Missing action: $label"
+        "Missing action: $label; foreground=${device.currentPackageName}; controls=" +
+            device.findObjects(By.clickable(true)).mapNotNull { it.text ?: it.contentDescription }.take(20)
     }.click()
 
     private fun description(prefix: String) = requireNotNull(device.wait(Until.findObject(By.descStartsWith(prefix)), timeout)) {
-        "Missing action description: $prefix; UI=" + device.findObjects(By.pkg(app.packageName)).mapNotNull { it.text ?: it.contentDescription }.take(25)
+        "Missing action description: $prefix; foreground=${device.currentPackageName}; UI=" + device.findObjects(By.clickable(true)).mapNotNull { it.text ?: it.contentDescription }.take(25)
     }
 
     private fun pdfView(view: View): PdfView? {
-        if (view is PdfView) return view
-        if (view is ViewGroup) for (i in 0 until view.childCount) pdfView(view.getChildAt(i))?.let { return it }
+        if (view is PdfView) return view.takeIf { it.isAttachedToWindow && it.isShown && it.hasWindowFocus() && it.pageCount > 0 }
+        if (view is ViewGroup) for (i in view.childCount - 1 downTo 0) pdfView(view.getChildAt(i))?.let { return it }
         return null
     }
 
@@ -60,16 +62,20 @@ class HighlightInteractionTest {
     // a physical pointer gesture or an accessibility click, never a Reader callback or store API.
     private fun touch(activity: ActivityScenario<MainActivity>, r: ContentRect, hold: Boolean = false) {
         device.waitForIdle()
-        val pt = await("First-page glyph not visible: $r") {
-            var result: Point? = null
+        var last: Pair<PdfView, Point>? = null
+        val pt = await("First-page glyph not stable: $r") {
+            var result: Pair<PdfView, Point>? = null
             activity.onActivity { a ->
                 val v = pdfView(a.window.decorView) ?: return@onActivity
+                if (!v.isShown || !v.hasWindowFocus() || v.pageCount == 0 || v.onFirstPaint != null) return@onActivity
                 val p = v.pageToScreen(1,(r.left+r.right)/2,(r.top+r.bottom)/2) ?: return@onActivity
                 if (p.x !in 0f..v.width.toFloat() || p.y !in 0f..v.height.toFloat()) return@onActivity
                 val xy = IntArray(2); v.getLocationOnScreen(xy)
-                result = Point(xy[0]+p.x.roundToInt(), xy[1]+p.y.roundToInt())
+                result = v to Point(xy[0]+p.x.roundToInt(), xy[1]+p.y.roundToInt())
             }
-            result
+            val stable = result?.takeIf { it == last }?.second
+            last = result
+            stable
         }
         if (hold) device.executeShellCommand("input swipe ${pt.x} ${pt.y} ${pt.x} ${pt.y} ${ViewConfiguration.getLongPressTimeout()+350}")
         else assertTrue(device.click(pt.x, pt.y))
@@ -109,7 +115,7 @@ class HighlightInteractionTest {
         }
     }
 
-    private fun shown(label: String) = assertTrue("Missing: $label", device.wait(Until.hasObject(By.text(label)), timeout))
+    private fun shown(label: String) = assertTrue("Missing: $label; foreground=${device.currentPackageName}", device.wait(Until.hasObject(By.text(label)), timeout))
 
     private fun db(id: String) = runBlocking { store.page(id, 1) }
 
@@ -123,11 +129,20 @@ class HighlightInteractionTest {
     }
 
     // Toggle chrome on blank paper, never on one of the selected glyphs.
-    private val blank = ContentRect(.50f,.10f,.50f,.10f)
-    private fun chrome(reader: ActivityScenario<MainActivity>) {
-        device.waitForIdle()
-        if (!device.hasObject(By.text("适合宽度"))) touch(reader,blank)
-        shown("适合宽度")
+    private val blank = ContentRect(.50f,.50f,.50f,.50f)
+    private fun chrome(reader: ActivityScenario<MainActivity>, action: () -> Unit = {}) {
+        // Every UiAutomator lookup waits for global idle, which can outlast the
+        // three-second toolbar. Keep the actual element timeouts and assertions.
+        val config = Configurator.getInstance()
+        val previous = config.waitForIdleTimeout
+        try {
+            config.setWaitForIdleTimeout(minOf(previous, 200L))
+            if (!device.hasObject(By.text("适合宽度"))) touch(reader,blank)
+            shown("适合宽度")
+            action()
+        } finally {
+            config.setWaitForIdleTimeout(previous)
+        }
     }
 
     @Test fun explicitlySaveThenReselectOnlyAAndVerifyBAfterReopen() = Fixture().use { f ->
@@ -136,12 +151,15 @@ class HighlightInteractionTest {
             stageColor(reader,a,"草绿")
             stageColor(reader,b,"天蓝")
             assertEquals(emptyList<TextAnnotation>(), db(f.id))
-            chrome(reader); click("保存副本")
+            chrome(reader) { click("保存副本") }
             val both = rows(f.id,"Expected both independent highlights after save") { it.size == 2 }
             val target = both.single { it.quote.contains("按") }; assertEquals(0x668BC34A,target.color)
             val other = both.single { it.quote.contains("跨") }; assertEquals(0x6642A5F5,other.color)
             touch(reader,a); description("更改标记颜色").click(); description("粉红，").click()
-            chrome(reader); assertEquals(both, db(f.id)); click("保存副本")
+            chrome(reader) {
+                assertEquals(both, db(f.id))
+                click("保存副本")
+            }
             val recolored = rows(f.id,"Expected only A recolored") { changes -> changes.any { it.id == target.id && it.color == 0x66F06292 } }
             val pink = recolored.single { it.id == target.id }
             assertEquals(target.copy(color=0x66F06292, updatedAt=pink.updatedAt), pink)
@@ -155,6 +173,8 @@ class HighlightInteractionTest {
             assertEquals(recolored, db(f.id))
             device.pressBack(); click("保存并离开")
             rows(f.id,"Save on exit must remove A and preserve B") { it == listOf(other) }
+            assertTrue("Saved copy must stay recent", library.reopen(f.id).opened > 0)
+            description("添加资料")
             description("继续阅读："); Unit
             other
         }
@@ -171,37 +191,74 @@ class HighlightInteractionTest {
             stageColor(reader,first.rects.first(),"草绿")
             reader.onActivity { it.startActivity(second.intent()) }
             click("继续阅读")
-            chrome(reader); shown(first.name)
+            chrome(reader) { shown(first.name) }
             assertFalse(library.list().any { it.name == second.name })
             reader.onActivity { it.startActivity(second.intent()) }
             click("放弃修改")
             val secondId = second.id
-            chrome(reader); shown(second.name)
+            await("Second document did not reach a readable frame") { library.reopen(secondId).opened.takeIf { it > 0 } }
+            chrome(reader) { shown(second.name) }
             stageColor(reader,second.rects.last(),"天蓝")
-            chrome(reader); click("保存副本")
+            chrome(reader) { click("保存副本") }
             rows(secondId,"Second document did not save its own mark") { it.size == 1 && it.single().quote.contains("跨") }
             assertTrue("Discarded first-document draft leaked",db(first.id).isEmpty())
         } }
     }
 
-    @Test fun bubbleReplySurvivesRemovingOnlyTheHighlight() = Fixture().use { f ->
-        val pref=app.getSharedPreferences("reader_ink",Context.MODE_PRIVATE)
-        val original=pref.getString("author",null)
-        try { f.launch().use { reader ->
+    @Test fun nativeCommentSurvivesIndependentHighlightRemoval() = Fixture().use { f ->
+        f.launch().use { reader ->
             val r=f.rects.first();touch(reader,r,true);click("PDF 高亮");touch(reader,r,true);click("写 PDF 批注")
             val fields=By.clazz("android.widget.EditText")
-            await("Need author and comment inputs") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Lin";it.last().text="Please review" }
-            click("完成"); description("查看Lin的批注").click();shown("Please review")
-            click("写回复")
-            // The saved byline is collapsed during ordinary replies.
-            assertEquals(1, device.findObjects(fields).size)
-            click("更改署名")
-            await("Need reply input") { device.findObjects(fields).takeIf { it.size==2 } }.also { it.first().text="Chen"; it.last().text="Confirmed" }
-            click("回复");shown("Confirmed");click("关闭")
-            touch(reader,r,true);click("取消 PDF 高亮");chrome(reader);click("保存副本")
-            rows(f.id,"Discussion/reply were lost or highlight survived") { all -> all.size==2 && all.any { it.kind=="discussion" && it.author=="Lin" } && all.any { it.kind=="reply" && it.author=="Chen" && it.body=="Confirmed" } }
-            click("返回书架");description("继续阅读：").click();description("查看Lin的批注，1条回复").click(); shown("Please review");shown("Confirmed");shown("Chen")
-        } } finally {pref.edit().putString("author",original).commit()}
+            await("Expected only comment input") { device.findObjects(fields).singleOrNull() }.text="Please review"
+            // The IME can move the dialog between locating the button and dispatching its tap.
+            val done = By.text("完成").enabled(true).pkg("cn.yuegou.app")
+            assertTrue("Enabled save action not found",device.wait(Until.hasObject(done),timeout))
+            device.waitForIdle()
+            var previous: android.graphics.Rect? = null
+            await("Save button did not settle") {
+                val action = device.findObject(done) ?: return@await null
+                val bounds = action.visibleBounds
+                action.takeIf { bounds == previous && !bounds.isEmpty }.also { previous=bounds }
+            }.click()
+            assertTrue("Comment editor did not close",device.wait(Until.gone(fields), timeout))
+            description("查看未署名的批注").click(); shown("Please review")
+            assertFalse(device.hasObject(By.text("写回复")))
+            assertFalse(device.hasObject(By.text("更改署名")))
+            click("关闭")
+            touch(reader,r,true);click("取消 PDF 高亮")
+            chrome(reader) { click("保存副本") }
+            rows(f.id,"Native comment was lost or highlight survived") { all ->
+                all.singleOrNull()?.let { it.kind=="discussion" && it.author==null && it.body=="Please review" } == true
+            }
+            // The committed row precedes the new review layer. Let the old bar
+            // close before tapping the new paper for a fresh toolbar interval.
+            assertTrue("Save still pending", device.wait(Until.gone(By.text("保存副本")), timeout))
+            assertTrue("Saved reader did not settle", device.wait(Until.gone(By.text("适合宽度")), timeout))
+            chrome(reader) { click("返回书架") }
+            description("继续阅读：" + f.name).click()
+            description("查看未署名的批注").click(); shown("Please review")
+        }
+    }
+
+    @Test fun togglingAndTimingOutToolsDoesNotResizePaper() = Fixture().use { f ->
+        f.launch().use { reader ->
+            fun location() = await("Expected rendered PDF") {
+                var result: List<Int>? = null
+                reader.onActivity { a ->
+                    val v = pdfView(a.window.decorView) ?: return@onActivity
+                    if (v.onFirstPaint != null) return@onActivity
+                    val p = v.pageToScreen(1,.5f,.5f) ?: return@onActivity
+                    val xy = IntArray(2); v.getLocationOnScreen(xy)
+                    result = listOf(v.width, v.height, xy[0] + p.x.roundToInt(), xy[1] + p.y.roundToInt())
+                }
+                result
+            }
+            val before = location()
+            chrome(reader)
+            assertEquals(before, location())
+            assertTrue(device.wait(Until.gone(By.text("适合宽度")), 5000))
+            assertEquals(before, location())
+        }
     }
 
     @Test fun backWithUnfinishedNotePreservesTextUntilDecision() = Fixture().use { f ->
@@ -223,10 +280,12 @@ class HighlightInteractionTest {
             assertTrue(db(f.id).isEmpty())
             backFromEditor(); click("保存并离开")
             val saved = rows(f.id,"Save on exit lost unfinished note") { it.size == 1 && it.single().body == note }.single()
-            description("继续阅读：").click(); description("查看${saved.author ?: "未署名"}的批注").click(); description("批注操作").click(); click("编辑")
-            shown("编辑批注")
-            requireNotNull(device.wait(Until.findObject(By.clazz("android.widget.EditText").text(note)), timeout)).text = "discard this revision"
-            click("取消"); click("放弃输入"); shown(note); click("关闭"); chrome(reader); click("返回书架"); description("继续阅读："); Unit
+            assertTrue("First paint did not persist recency", library.reopen(f.id).opened > 0)
+            description("添加资料")
+            description("继续阅读：").click(); description("查看${saved.author ?: "未署名"}的批注").click()
+            shown(note); click("关闭")
+            chrome(reader) { click("返回书架") }
+            description("继续阅读："); Unit
             assertEquals(listOf(saved),db(f.id))
         }
     }

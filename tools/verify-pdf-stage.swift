@@ -9,12 +9,12 @@ let usage = """
 Usage:
   swift tools/verify-pdf-stage.swift fixture SOURCE.pdf
   swift tools/verify-pdf-stage.swift inspect ANY.pdf
-  swift tools/verify-pdf-stage.swift candidate SOURCE.pdf EDITED.pdf SHARED-ORIGINAL.pdf EXPECTED-NAME NEW-RENDER-DIRECTORY
-Candidate case: move PHOTO-B to front, place supplied proof in its box, fill name, check attendance, draw in the signature box,
+  swift tools/verify-pdf-stage.swift candidate SOURCE.pdf EDITED.pdf SHARED-ORIGINAL.pdf NEW-RENDER-DIRECTORY
+Candidate case: move PHOTO-B to front without modifying fields,
 comment ‘建议改为 15 天’ on ‘付款期限 30 天’ and ‘请核对这一项’ on the SECOND ‘275 元’. Preserve the three imported annotations.
 Exit 0 for passing assertions, 1 for failed assertions, 2 for usage/unreadable input. Inspect only inventories; no acceptance verdict.
 """
-guard let mode = args.first, (mode == "candidate" && args.count == 6) || (["fixture", "inspect"].contains(mode) && args.count == 2) else { stop(usage) }
+guard let mode = args.first, (mode == "candidate" && args.count == 5) || (["fixture", "inspect"].contains(mode) && args.count == 2) else { stop(usage) }
 func load(_ path: String) -> PDFDocument {
     guard let doc = PDFDocument(url: URL(fileURLWithPath: path)), !doc.isLocked, doc.pageCount > 0 else { stop("Unreadable or locked PDF: \(path)") }; return doc
 }
@@ -38,8 +38,6 @@ func fields(_ doc: PDFDocument) -> Int {
           CGPDFDictionaryGetArray(form, "Fields", &array), let array else { return 0 }; return CGPDFArrayGetCount(array)
 }
 func overlaps(_ lhs: CGRect, _ rhs: CGRect) -> Bool { let i = lhs.intersection(rhs); return !i.isNull && i.width*i.height >= rhs.width*rhs.height*0.30 }
-let nameArea = CGRect(x:110,y:395,width:230,height:34), checkArea = CGRect(x:110,y:355,width:22,height:22)
-let photoArea = CGRect(x:100,y:178,width:200,height:152), signatureArea = CGRect(x:110,y:74,width:184,height:60)
 let docs = load(args[1]); inventory(docs)
 if mode == "inspect" { exit(0) }
 func checkInputs(_ doc: PDFDocument) {
@@ -59,8 +57,8 @@ func checkInputs(_ doc: PDFDocument) {
 }
 checkInputs(docs)
 if mode == "fixture" { exit(failed == 0 ? 0 : 1) }
-let edited = load(args[2]), expectedName = args[4], renderDir = URL(fileURLWithPath:args[5],isDirectory:true)
-guard !expectedName.isEmpty, !FileManager.default.fileExists(atPath:renderDir.path) else { stop("Pass an expected name and a new render directory") }
+let edited = load(args[2]), renderDir = URL(fileURLWithPath:args[4],isDirectory:true)
+guard !FileManager.default.fileExists(atPath:renderDir.path) else { stop("Pass a new render directory") }
 try FileManager.default.createDirectory(at:renderDir, withIntermediateDirectories:true)
 let sourceSHA = try digest(args[1]), sharedSHA = try digest(args[3]), editSHA = try digest(args[2]); print("source \(sourceSHA)\nshared \(sharedSHA)\nedited \(editSHA)")
 expect(sharedSHA == sourceSHA, "shared original SHA-256 equals source"); expect(editSHA != sourceSHA,"edited file differs from original")
@@ -91,11 +89,11 @@ for (orig,new,type,text) in [(srcA,a,"Highlight","导入样本高亮"),(srcA,a,"
     }
 }
 let nameWidget = a.annotations.first { $0.type == "Widget" && $0.fieldName == "registration_name" }
-let nameInBox = edited.findString(expectedName,withOptions:[]).contains { $0.pages.first === a && nameArea.intersects($0.bounds(for:a)) }
-expect(nameWidget?.widgetStringValue == expectedName || nameInBox,"expected name in widget or flattened text within name box")
-if let check = a.annotations.first(where: { $0.type == "Widget" && $0.fieldName == "registration_attend" }) {
-    expect(check.buttonWidgetState == .onState, "retained checkbox is on")
-}
+expect(fields(edited) == 2 && nameWidget != nil && (nameWidget?.widgetStringValue ?? "").isEmpty, "no implicit form changes")
+expect(a.annotations.contains { $0.fieldName == "registration_attend" && $0.buttonWidgetState == .offState }, "checkbox preserved")
+expect(edited.findString("PRIVATE-V21-NOTE",withOptions:[]).isEmpty &&
+       !pages(edited).flatMap(\.annotations).contains { $0.contents?.contains("PRIVATE-V21-NOTE") == true },
+       "no private notes in text or annotations")
 // Render in raw PDF page coordinates. PDFKit's draw includes widgets/annotations, unlike CGPDFPage draw alone.
 // Use 2px/pt RGBx bytes and a white background, compare marked areas against this exact unedited source.
 struct Raster {
@@ -109,26 +107,9 @@ struct Raster {
         bytes = Array(UnsafeBufferPointer(start:ctx.data!.assumingMemoryBound(to:UInt8.self),count:width*height*4)); cg = ctx.makeImage()!
     }
     func save(_ name:String) throws { try NSBitmapImageRep(cgImage:cg).representation(using:.png,properties:[:])!.write(to:renderDir.appendingPathComponent(name)) }
-    func offset(_ x:Int,_ y:Int) -> Int { ((height-1-y)*width+x)*4 }
 }
-let baseline = Raster(srcA), filled = Raster(a), attached = Raster(b)
-try baseline.save("original-form-unrotated.png"); try filled.save("edited-form-unrotated.png"); try attached.save("edited-attachment-unrotated.png")
-func changedInk(_ area:CGRect, _ count:Int, _ label:String) {
-    let r = area.insetBy(dx:2,dy:2); var added = 0
-    for y in Int(2*r.minY)..<Int(2*r.maxY) { for x in Int(2*r.minX)..<Int(2*r.maxX) {
-        let off = baseline.offset(x,y); let old = baseline.bytes[off..<off+3].map(Int.init).reduce(0,+); let new = filled.bytes[off..<off+3].map(Int.init).reduce(0,+)
-        if new < 440 && old-new > 190 { added += 1 }
-    } }; expect(added >= count,"\(label) visibly added inside box (\(added) darkened pixels)")
-}
-changedInk(nameArea,30,"name"); changedInk(checkArea,8,"tick"); changedInk(signatureArea,24,"signature")
-var colored = [0,0,0], outside = 0
-for y in 0..<attached.height { for x in 0..<attached.width {
-    let off = attached.offset(x,y), r = Int(attached.bytes[off]), g = Int(attached.bytes[off+1]), bl = Int(attached.bytes[off+2]); let color: Int
-    if r > 180 && g > 140 && g < 220 && bl < 105 { color = 0 }
-    else if r < 60 && g > 110 && g < 195 && bl > 110 && bl < 205 { color = 1 }
-    else if r > 155 && r < 235 && g < 70 && bl > 45 && bl < 125 { color = 2 } else { continue }
-    if photoArea.insetBy(dx:-1,dy:-1).contains(CGPoint(x:CGFloat(x)/2,y:CGFloat(y)/2)) { colored[color] += 1 } else { outside += 1 }
-} }
-expect(colored.allSatisfy { $0 > 30 } && outside <= 16,"all three proof photo colors inside rotated stamp box (\(colored) inside, \(outside) outside)")
-print("Rendered evidence in \(renderDir.path). Inspect exact glyphs, signature shape and photo orientation visually.")
+try Raster(srcA).save("original-form-unrotated.png")
+try Raster(a).save("edited-form-unrotated.png")
+try Raster(b).save("edited-attachment-unrotated.png")
+print("Rendered evidence in \(renderDir.path).")
 exit(failed == 0 ? 0 : 1)

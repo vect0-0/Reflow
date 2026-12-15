@@ -35,7 +35,7 @@ object PdfConvert {
     /** PdfRenderer differs between Android releases in its annotation support. Make the
      * selected appearances part of a private render-only page, then clear its /Annots. */
     fun <T> withRenderSource(ctx: Context, source: File, includeAnnotations: Boolean,
-                             selected: (Int) -> Boolean, check: () -> Unit, printing: Boolean = false, use: (File) -> T): T {
+                             selected: (Int) -> Boolean, check: () -> Unit, use: (File) -> T): T {
         PDFBoxResourceLoader.init(ctx.applicationContext)
         var staged: File? = null
         try {
@@ -45,7 +45,7 @@ object PdfConvert {
                 doc.pages.forEachIndexed { index, page ->
                     check()
                     if (!selected(index) || page.annotations.isEmpty()) return@forEachIndexed
-                    flattenVisible(doc, page, includeAnnotations, printing, check)
+                    flattenVisible(doc, page, includeAnnotations, check)
                     page.cosObject.removeItem(COSName.ANNOTS)
                     changed = true
                 }
@@ -60,12 +60,12 @@ object PdfConvert {
         } finally { staged?.delete() }
     }
 
-    internal fun flattenVisible(doc: PDDocument, page: PDPage, includeAnnotations: Boolean, printing: Boolean = false, check: () -> Unit) {
+    internal fun flattenVisible(doc: PDDocument, page: PDPage, includeAnnotations: Boolean, check: () -> Unit) {
         PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { canvas ->
             for (a in page.annotations) {
                 check()
                 if (!includeAnnotations && a.subtype != "Widget") continue
-                if (if (printing) !a.isPrinted else a.isNoView) continue
+                if (a.isNoView) continue
                 if (a.isHidden || a.isInvisible || a.subtype == "Popup" || a.cosObject.isTextReply()) continue
                 val rect = a.rectangle ?: continue
                 if (rect.width <= 0f || rect.height <= 0f) continue

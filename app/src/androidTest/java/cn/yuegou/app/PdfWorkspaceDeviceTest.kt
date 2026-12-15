@@ -57,29 +57,28 @@ class PdfWorkspaceDeviceTest {
     @Test fun sameSelectionStageExportDeleteReopen() = runBlocking {
         val src = document(); val bytes = src.readBytes(); val book = import(src)
         val ids = open(book).use { w ->
-            val h = w.highlight(selected, green); val d = w.discuss(selected,"初稿","张三"); val r = w.reply(d,"回复","李四")
+            val h = w.highlight(selected, green); val d = w.annotate(selected,"初稿")
             assertEquals(listOf(band), h.rects); assertTrue(AnnotationStore(app).all(book.id).isEmpty())
             assertTrue(PdfAnnotations.read(app,w.savedForDelivery()).isEmpty())
             val embedded = w.materialize(); val draft = temp()
             PdfWorkshop.assemble(app,listOf(Sheet(embedded,2),Sheet(embedded,1,90)),draft)
             w.stage(draft, listOf(2,1)); w.loaded(PdfAnnotations.read(app,draft))
             assertEquals(setOf(2),w.visible().map { it.page }.toSet())
-            assertEquals(3,w.visible().size)
+            assertEquals(2,w.visible().size)
             val root = w.visible().single { it.id == d.id }; w.update(root,root.copy(body="修订"))
-            w.save(); listOf(h.id,d.id,r.id)
+            w.save(); listOf(h.id,d.id)
         }
-        val (hid, did, rid) = ids
+        val (hid, did) = ids
         open(book).use { w ->
             val rows = AnnotationStore(app).all(book.id).associateBy { it.id }
             assertEquals(ids.toSet(), rows.keys); assertTrue(rows.values.all { it.page == 2 })
             assertEquals(green, rows.getValue(hid).color); assertNull(rows.getValue(hid).body)
-            assertEquals("修订", rows.getValue(did).body); assertEquals("张三", rows.getValue(did).author)
-            assertEquals("原句", rows.getValue(did).quote); assertEquals("李四",rows.getValue(rid).author)
-            val marks = w.visible().associateBy { it.id }; assertEquals(did,marks.getValue(rid).parentId)
-            assertEquals(rows.getValue(rid).createdAt,marks.getValue(rid).createdAt)
+            assertEquals("修订", rows.getValue(did).body); assertNull(rows.getValue(did).author)
+            assertEquals("原句", rows.getValue(did).quote)
+            val marks = w.visible().associateBy { it.id }
             w.update(marks.getValue(did),null)
             assertEquals(listOf(hid),w.visible().map { it.id })
-            assertEquals(3,PdfAnnotations.read(app,w.savedForDelivery()).size)
+            assertEquals(2,PdfAnnotations.read(app,w.savedForDelivery()).size)
             assertEquals(listOf(hid),PdfAnnotations.read(app,w.materialize()).map { it.id }); w.save()
         }
         open(book).use { assertEquals(listOf(hid),it.visible().map { m -> m.id }) }
@@ -100,13 +99,12 @@ class PdfWorkspaceDeviceTest {
         open(book).use { w ->
             val h = w.visible().single { it.id == id }; val d = w.visible().single { it.id == rootId }
             assertNull(h.body); assertEquals("old body",d.body); assertEquals("old author",d.author); assertEquals("原句",d.quote)
-            w.reply(d,"new child","Reader"); w.update(h,null)
+            w.update(h,null)
             assertEquals(setOf(id,rootId),PdfAnnotations.read(app,w.savedForDelivery()).map { it.id }.toSet())
             w.save()
         }
         open(book).use { w ->
-            val marks = w.visible(); assertEquals(2,marks.size)
-            assertEquals(rootId,marks.single { it.kind == "reply" }.parentId)
+            val marks = w.visible(); assertEquals(rootId, marks.single().id)
             val root = marks.single { it.kind == "discussion" }; w.update(root,null); w.save()
         }
         open(book).use { assertTrue(it.visible().isEmpty()); assertTrue(PdfAnnotations.read(app,it.savedForDelivery()).isEmpty()) }
@@ -116,7 +114,7 @@ class PdfWorkspaceDeviceTest {
     @Test fun staleRevisionZeroLocalRowsAbortPublishWithoutLosingEitherEdit() = runBlocking {
         val src = document(); val book = import(src)
         open(book).use { w ->
-            val draft = w.discuss(selected,"待保存","甲")
+            val draft = w.annotate(selected,"待保存")
             val other = AnnotationStore(app).add(book.id,2,0,1,"乙",listOf(RectF(.1f,.2f,.4f,.3f)),color=green)
             assertThrows(IllegalStateException::class.java) { runBlocking { w.save() } }
             assertTrue(w.dirty); assertEquals(listOf(draft.id),w.visible().map { it.id })
@@ -132,35 +130,17 @@ class PdfWorkspaceDeviceTest {
         open(book).use { w -> assertTrue(w.visible().isEmpty()) }
     }
 
-    @Test fun encryptedDiscussionsReopenAndStaleRootDeleteCannotOrphanNewReplies() = runBlocking {
+    @Test fun encryptedSourcesCannotPersistNewMarksOrDecodedCopies() = runBlocking {
         val source = document("native", encrypted=true); val bytes = source.readBytes(); val book = import(source,true)
-        ReadingMarks(app).setNote(book.id,2,"旧整页便签")
         open(book).use { w ->
-            val root = w.discuss(selected,"本地讨论","甲"); w.reply(root,"第一条","乙"); w.highlight(selected,green)
-            val imported = w.visible().single { it.kind == "discussion" && it.id != root.id }; assertFalse(w.editable(imported))
-            w.reply(imported,"给原件批注的回复","丙")
-            val pageNote = w.visible().single { it.kind == "note" }; assertTrue(w.editable(pageNote))
-            w.update(pageNote,pageNote.copy(body="已改整页便签")); w.save()
+            assertThrows(IllegalStateException::class.java) { w.annotate(selected, "绝不能写入") }
+            assertThrows(IllegalStateException::class.java) { w.highlight(selected,green) }
+            assertFalse(w.dirty)
+            assertTrue(w.visible().none { w.editable(it) })
+            assertTrue(AnnotationStore(app).all(book.id).isEmpty())
             assertArrayEquals(bytes,w.savedForDelivery().readBytes())
         }
-        open(book).use { stale ->
-            val root = stale.visible().single { it.body == "本地讨论" }
-            assertEquals("甲",root.author); assertEquals("原句",root.quote); assertNotNull(root.createdAt)
-            stale.update(root,null)
-            open(book).use { concurrent -> concurrent.reply(concurrent.visible().single { it.id == root.id },"并发回复","丁"); concurrent.save() }
-            assertThrows(IllegalStateException::class.java) { runBlocking { stale.save() } }
-            assertTrue(stale.dirty)
-        }
-        open(book).use { w ->
-            val root = w.visible().single { it.body == "本地讨论" }
-            assertEquals(setOf("乙","丁"),w.visible().filter { it.parentId == root.id }.map { it.author }.toSet())
-            w.update(root,null); w.save()
-        }
-        open(book).use { w ->
-            assertEquals(setOf("old body", "给原件批注的回复", "已改整页便签"),w.visible().mapNotNull { it.body }.toSet())
-            assertEquals(2,w.visible().count { it.kind == "highlight" }); assertEquals(0L,w.saved.revision)
-            assertEquals(library.file(book.id),w.savedForDelivery())
-        }
-        assertFalse(File(app.filesDir,"working/${book.id}").exists()); assertArrayEquals(bytes,library.file(book.id).readBytes())
+        assertFalse(File(app.filesDir,"working/${book.id}").exists())
+        assertArrayEquals(bytes,library.file(book.id).readBytes())
     }
 }

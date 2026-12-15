@@ -48,13 +48,14 @@ class PdfDiscussionFileTest {
             page.cosObject.setItem("Annots",annots); doc.save(out)
         }
     }
-    @Test fun writesIndependentRootMetadataAndReplyReferencesInAnyOrder() {
+    @Test fun writesIndependentMetadataAndRejectsNewReplies() {
         val root = NativeMark("root",1,"discussion",listOf(box),"讨论𠀁",0xff2277aa.toInt(),author="作者𠀀",createdAt=creation,quote="所选文字")
         val note = root.copy(id="note",kind="note",quote=null)
         val reply = root.copy(id="reply",kind="reply",parentId=root.id,rects=emptyList())
         val deep = reply.copy(id="deep",parentId=reply.id)
         val noteReply = reply.copy(id="noteReply",parentId=note.id)
-        val marks = listOf(deep,noteReply,reply,note,root)
+        assertThrows(IllegalArgumentException::class.java) { apply(pageFile(),listOf(deep,noteReply,reply,note,root)) }
+        val marks = listOf(note,root)
         val first = apply(pageFile(),marks)
         assertEquals(marks.associateBy { it.id },list(first))
         PDDocument.load(first).use { doc ->
@@ -65,16 +66,9 @@ class PdfDiscussionFileTest {
             assertEquals(root.author,a.cosObject.getString("T")); assertEquals(creation/1000*1000,a.cosObject.getDate("CreationDate").timeInMillis)
             assertTrue(a.normalAppearanceStream.contents.bufferedReader().use { "S" in it.readLines() })
             assertFalse(a.cosObject.containsKey("IRT")); assertEquals("Text", byId.getValue(note.id).subtype)
-            for (m in listOf(reply,deep,noteReply)) {
-                val child = byId.getValue(m.id); assertEquals("Text",child.subtype); assertFalse(child.isPrinted)
-                assertEquals("R",child.cosObject.getNameAsString("RT"))
-                assertTrue(child.cosObject.getItem("IRT") is COSObject)
-                assertSame(byId.getValue(m.parentId!!).cosObject,child.cosObject.getDictionaryObject("IRT"))
-                assertFalse(child.normalAppearanceStream.contents.bufferedReader().use { it.readLines().any { op -> op in listOf("f","S","Do") } })
-            }
         }
         assertEquals(list(first),list(apply(first,marks)))
-        val removed = apply(first,deletes=setOf(root.id)); assertEquals(setOf(note.id,noteReply.id), list(removed).keys)
+        val removed = apply(first,deletes=setOf(root.id)); assertEquals(setOf(note.id), list(removed).keys)
     }
     @Test fun importsAndConvertsForeignLegacyGraphWithoutGhostsAcrossTwoExports() {
         val source = foreign(); val bytes = source.readBytes()

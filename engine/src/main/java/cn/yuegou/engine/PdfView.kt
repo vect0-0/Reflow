@@ -114,6 +114,10 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     fun setInk(strokes: List<NativeMark>) { ink = strokes.groupBy { it.page }; invalidate() }
     private var marks = emptyMap<Int, List<PdfMark>>()
     private var wholePage = false
+    private var fitWidth = true
+    private var diskCache: PdfDiskCache? = null
+    private var constrained = context.getSystemService(android.app.ActivityManager::class.java).isLowRamDevice
+    var onViewportChanged: ((ReaderViewport, PdfRegion) -> Unit)? = null
     /** 返回实际页码与未裁边原页归一化坐标；页间距不回调。 */
     var onShowTools: (() -> Unit)? = null
     var onFirstPaint: (() -> Unit)? = null
@@ -170,7 +174,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         }
     }
     private val previewBudget = budget.previews
-    // 两份独立上限：已发布的高清组，以及当前正在拼装的一组；前者不会显示半张新图。
+    // 两份独立上限：已发布的高清组，以及当前正在拼装的一组；新组按格覆盖旧组。
     private val groupBudget = budget.group
     private val previews = object : LruCache<Int, Bitmap>(previewBudget) {
         override fun sizeOf(key: Int, value: Bitmap) = value.allocationByteCount
@@ -219,9 +223,14 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     fun open(file: File, page: Int, onPage: (Int) -> Unit) = open(file, page, null, onPage)
 
     /** 后台调用 fdOpener；每次须返回新的可随机访问描述符，所有权转交给阅读器。 */
-    fun open(file: File, page: Int, fdOpener: (() -> ParcelFileDescriptor)?, onPage: (Int) -> Unit) {
+    fun open(file: File, page: Int, fdOpener: (() -> ParcelFileDescriptor)?, onPage: (Int) -> Unit) =
+        open(file, page, fdOpener, null, 0, onPage)
+
+    fun open(file: File, page: Int, fdOpener: (() -> ParcelFileDescriptor)?, cache: PdfDiskCache?,
+             pages: Int, onPage: (Int) -> Unit) {
         check(!disposed)
         val id = ++generation
+        diskCache = cache
         pendingAnchor = null; setSelection(null,null)
         stopFling()
         touching = false
@@ -234,8 +243,17 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         openingPage = null
         loading.show("正在打开 PDF", animate = true)
         clearRasterState()
+        fitWidth = !wholePage
         zoom = 1.0; x = 0.0; y = 0.0; direction = 1
         viewportChanged()
+        val region = crop
+        // Decode a recent ordinary page concurrently with renderer startup, never before version validation.
+        val warm = if (page in 1..pages && cache != null) java.util.concurrent.CompletableFuture.supplyAsync {
+            val ratios = cache.ratios(pages) ?: cache.ratios(pages, partial = true) ?: return@supplyAsync null
+            if (ratios[page - 1] == 0.0) return@supplyAsync ratios to null
+            val size = previewSize(ratios[page - 1] * region.height / region.width)
+            ratios to cache.preview(page - 1, region, size.width, size.height)
+        } else null
         worker.execute {
             closeRenderer()
             if (id != generation) return@execute
@@ -243,27 +261,35 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 val fd = fdOpener?.invoke() ?: ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 val doc = try { PdfRenderer(fd) } catch (e: Throwable) { fd.close(); throw e }
                 renderer = doc
-                val ratios = DoubleArray(doc.pageCount)
+                val cached = warm?.get()?.takeIf { it.first.size == doc.pageCount }
+                val ratios = cached?.first ?: DoubleArray(doc.pageCount)
                 require(ratios.isNotEmpty())
                 val errors = mutableSetOf<Int>()
                 // Publish the opening spread first; exact dimensions of distant pages can
                 // be read between raster jobs. The working array stays on the render thread.
                 val target = (page - 1).coerceIn(ratios.indices)
-                val initial = if (ratios.size <= 64) ratios.indices else
-                    maxOf(0, target - 2)..minOf(ratios.lastIndex, target + 2)
+                val initial = maxOf(0, target - 2)..minOf(ratios.lastIndex, target + 2)
+                var measured = false
                 for (i in initial) {
                     if (generation != id) return@execute
+                    if (ratios[i] > 0) continue
                     ratios[i] = measurePage(doc, i, errors)
+                    measured = true
                 }
+                // An early exit must not discard exact dimensions for the opening spread.
+                // Zero slots remain unknown and are never used to position the viewport.
+                val unfinished = ratios.any { it == 0.0 }
+                if (measured && errors.isEmpty()) cache?.saveRatios(ratios, partial = unfinished)
                 val provisional = DoubleArray(ratios.size) { i -> ratios[i].takeIf { it > 0 } ?: ratios[target] }
                 ui.post { if (id == generation) {
+                    if (region == crop) cached?.second?.let { previews.put(target, it) }
                     originalRatios = provisional; pdfLayout = croppedLayout(provisional); pageCount = ratios.size; failed = errors.toMutableSet()
                     if (requested !in 1..pageCount) { invalidPage(); requested = 1 }
                     openingPage = requested - 1
                     val saved = pendingAnchor
                     pendingAnchor = null
                     if (saved != null && saved.page in 1..pageCount) restoreViewport(saved) else jump(requested)
-                    if (initial != ratios.indices) measureRemaining(id, ratios, errors, 0)
+                    if (unfinished) measureRemaining(id, ratios, errors, 0, cache)
                 } }
             } catch (e: Exception) {
                 closeRenderer()
@@ -281,7 +307,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         }
     } catch (_: Exception) { errors.add(index); 1.0 }
 
-    private fun measureRemaining(id: Long, ratios: DoubleArray, errors: MutableSet<Int>, offset: Int) {
+    private fun measureRemaining(id: Long, ratios: DoubleArray, errors: MutableSet<Int>, offset: Int,
+                                 cache: PdfDiskCache?) {
         worker.execute {
             val doc = renderer ?: return@execute
             val end = minOf(offset + 16, ratios.size)
@@ -289,16 +316,25 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 if (generation != id) return@execute
                 if (ratios[i] == 0.0) ratios[i] = measurePage(doc, i, errors)
             }
+            if (end == ratios.size && generation == id && errors.isEmpty()) cache?.saveRatios(ratios)
             ui.post {
                 if (generation != id) return@post
                 if (end < ratios.size) {
-                    measureRemaining(id, ratios, errors, end)
+                    measureRemaining(id, ratios, errors, end, cache)
                 } else if (originalRatios?.contentEquals(ratios) != true || errors.isNotEmpty()) {
                     val anchor = captureViewport()
+                    val previousRatios = originalRatios
+                    for (i in ratios.indices) if (previousRatios?.get(i) != ratios[i]) {
+                        detail.remove(i)
+                        if (staging?.first == i) staging = null
+                    }
                     originalRatios = ratios
                     pdfLayout = croppedLayout(ratios)
                     failed.addAll(errors)
-                    if (anchor != null) restoreViewport(anchor) else jump(requested)
+                    if (anchor != null) {
+                        val changed = previousRatios?.get(anchor.page - 1) != ratios[anchor.page - 1]
+                        restoreViewport(anchor, refitPage = changed)
+                    } else jump(requested)
                 }
             }
         }
@@ -391,20 +427,23 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val i = m.pageAt(y, w)
         return ReaderViewport(i + 1, crop.originalX(((x + viewWidth / 2.0) / w).toFloat().coerceIn(0f,1f)),
             crop.originalY(((y - m.top(i,w)) / m.height(i,w)).toFloat().coerceIn(0f,1f)), zoom, wholePage,
-            max(0.0, y - m.top(i,w) - m.height(i,w)), viewWidth, viewHeight)
+            max(0.0, y - m.top(i,w) - m.height(i,w)), viewWidth, viewHeight, fitWidth)
     }
     fun captureViewport(): ReaderViewport? = anchor(paperWidth, width)
-    fun restoreViewport(value: ReaderViewport) {
+    fun restoreViewport(value: ReaderViewport) = restoreViewport(value, refitPage = false)
+    private fun restoreViewport(value: ReaderViewport, refitPage: Boolean) {
         val m = pdfLayout
         if (m == null || width == 0 || height == 0) { pendingAnchor = value; return }
         if (value.page !in 1..m.count) return
         stopFling()
         val i = value.page - 1
         wholePage = value.fitWholePage
+        fitWidth = value.fitWidth && !wholePage
         val resized = value.viewWidth != width || value.viewHeight != height
         zoom = when {
-            wholePage && resized -> fittedWidth(width,height,m.height(i,1.0))/width
+            wholePage && (resized || refitPage) -> fittedWidth(width,height,m.height(i,1.0))/width
             wholePage -> value.zoom
+            fitWidth -> 1.0
             else -> value.zoom.coerceAtMost(8.0)
         }
         x = crop.localX(value.x) * paperWidth - width / 2.0
@@ -443,10 +482,10 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     }
 
     fun setMarks(value: List<PdfMark>) { marks = value.groupBy { it.page }; invalidate() }
-    fun fitPage() { wholePage = true; jump(lastReported.takeIf { it > 0 } ?: requested) }
+    fun fitPage() { wholePage = true; fitWidth = false; jump(lastReported.takeIf { it > 0 } ?: requested) }
 
     fun fit() {
-        wholePage = false
+        wholePage = false; fitWidth = true
         val m = pdfLayout ?: return
         stopFling()
         val w = paperWidth
@@ -470,6 +509,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val page = m.pageAt(y, w) + 1
         viewportChanged()
         if (lastReported != page) { lastReported = page; report?.invoke(page) }
+        if (width > 0 && height > 0 && page - 1 !in failed) captureViewport()?.let { onViewportChanged?.invoke(it, crop) }
     }
 
     private fun viewportChanged() {
@@ -495,7 +535,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         override fun onScale(d: ScaleGestureDetector): Boolean {
             val m = pdfLayout ?: return false
             val before = paperWidth
-            wholePage = false
+            wholePage = false; fitWidth = false
             zoom = (zoom * d.scaleFactor).coerceIn(min(1.0, zoom), 8.0)
             val ratio = paperWidth / before
             x = (x + fx) * ratio - d.focusX
@@ -658,8 +698,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         return true
     }
 
-    private fun previewSize(m: PdfLayout, page: Int): RasterSize {
-        val ratio = m.height(page, 1.0).coerceAtLeast(1e-9)
+    private fun previewSize(value: Double): RasterSize {
+        val ratio = value.coerceAtLeast(1e-9)
         val w = minOf(PREVIEW_EDGE.toDouble(), PREVIEW_EDGE / ratio, sqrt(PREVIEW_PIXELS / ratio))
         return RasterSize(floor(w).toInt().coerceAtLeast(1), floor(w * ratio).toInt().coerceAtLeast(1))
     }
@@ -680,13 +720,14 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         // 打开时若用户已滚离原目标，改为等待实际在看的页，不让提示留在画面上。
         val front = pages.firstOrNull()?.index
         val waiting = openingPage
-        if (waiting != null && front != null && pages.none { it.index == waiting }) openingPage = front
+        if (waiting != null && front != null && (pages.none { it.index == waiting } ||
+                (waiting in failed && front != waiting))) openingPage = front
         var remaining = previewBudget
         val visible = mutableMapOf<Int, RasterSize>()
         val adjacent = mutableMapOf<Int, RasterSize>()
         fun include(out: MutableMap<Int, RasterSize>, index: Int) {
             if (index !in 0 until m.count || index in failed || (out === adjacent && index in failedPrefetch)) return
-            val size = previewSize(m, index)
+            val size = previewSize(m.height(index, 1.0))
             if (size.bytes > remaining) return
             out[index] = size
             remaining -= size.bytes
@@ -696,8 +737,13 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         for (page in pages) if (page.index !in visible) include(visible, page.index)
         val before = (front ?: first) - 1
         val after = (pages.lastOrNull()?.index ?: first) + 1
-        if (direction >= 0) { include(adjacent, after); include(adjacent, before) }
-        else { include(adjacent, before); include(adjacent, after) }
+        val ahead = if (direction >= 0) after else before
+        val behind = if (direction >= 0) before else after
+        include(adjacent, ahead)
+        if (!constrained) {
+            if (moving) include(adjacent, ahead + direction)
+            include(adjacent, behind)
+        }
         return Viewport(viewportVersion, pages, visible, adjacent).also { viewport = it }
     }
 
@@ -711,20 +757,20 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             if (p.index in failed) {
                 canvas.drawText("第 ${p.index + 1} 页渲染失败", 12 * density,
                     min(bottom - 1, max(0.0, p.top) + 24 * density).toFloat(), text)
-                finishOpening(p.index)
+                if (openingPage == p.index) loading.show("")
                 continue
             }
             previews.get(p.index)?.let { bmp ->
                 dest.set((-x).toFloat(), p.top.toFloat(), (w - x).toFloat(), bottom.toFloat())
                 canvas.drawBitmap(bmp, null, dest, bitmapPaint)
-                onFirstPaint?.let { ready ->
+                if (p.index == openingPage) onFirstPaint?.let { ready ->
                     val id = generation
                     onFirstPaint = null
                     post { if (generation == id && !disposed) ready() }
                 }
                 finishOpening(p.index)
             }
-            detail.get(p.index)?.let { group ->
+            fun drawGroup(group: DetailGroup) {
                 val scale = w / group.level
                 val save = canvas.save()
                 canvas.clipRect(0f, max(0.0, p.top).toFloat(), width.toFloat(), min(height.toDouble(), bottom).toFloat())
@@ -740,6 +786,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 }
                 canvas.restoreToCount(save)
             }
+            detail.get(p.index)?.let(::drawGroup)
+            staging?.takeIf { it.first == p.index }?.second?.let(::drawGroup)
             marks[p.index + 1]?.let { overlays ->
                 val save = canvas.save()
                 canvas.clipRect((-x).toFloat(), p.top.toFloat(), (w - x).toFloat(), bottom.toFloat())
@@ -850,9 +898,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             return false
         }
         if (enqueuePreview(v.visiblePreviews)) return
-        if (moving) {
-            staging = null
-        } else {
+        if (moving && enqueuePreview(v.adjacent, prefetch = true)) return
+        run {
             val targets = detailTargets(v)
             for ((page, target) in targets) {
                 val range = target.range
@@ -868,7 +915,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                     }
                 }
                 var next: Cell? = null
-                scan@ for (row in range.rows) for (col in range.cols) {
+                val order = if (direction < 0) range.rows.reversed() else range.rows
+                scan@ for (row in order) for (col in range.cols) {
                     val cell = Cell(col, row)
                     if (cell !in group.cells) { next = cell; break@scan }
                 }
@@ -897,8 +945,16 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
 
     private fun render(task: RenderTask) {
         inFlight = task
+        val cache = diskCache
         worker.execute {
             if (task.document != generation) return@execute
+            if (task.cell == null && cache != null) {
+                val cached = cache.preview(task.page, task.region, task.size.width, task.size.height)
+                if (cached != null) {
+                    ui.post { complete(task, cached, fromDisk = true) }
+                    return@execute
+                }
+            }
             var allocated: Bitmap? = null
             val bmp = try {
                 checkNotNull(renderer).openPage(task.page).use { p ->
@@ -926,7 +982,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         }
     }
 
-    private fun complete(task: RenderTask, bmp: Bitmap?) {
+    private fun complete(task: RenderTask, bmp: Bitmap?, fromDisk: Boolean = false) {
         if (task.document != generation || inFlight !== task) {
             bmp?.recycle()
             return
@@ -946,6 +1002,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 // 滚动至新视口后，插入邻页底图前先保护当前可见缓存。
                 for (page in v.visiblePreviews.keys) previews.get(page)
                 previews.put(task.page, bmp)
+                if (!fromDisk && !task.prefetch) diskCache?.rememberPreview(task.page, crop, bmp)
                 if (visible != null) postInvalidateOnAnimation()
             } else {
                 // 预取失败不把页面标为损坏；真正进入视口时还可以重试一次。
@@ -953,12 +1010,13 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 viewportChanged()
             }
         } else {
-            val target = if (moving) null else detailTargets(v)[task.page]
+            val target = detailTargets(v)[task.page]
             val pending = staging?.takeIf { it.first == task.page && it.second.level == task.level }?.second
             if (target == null || target.range.level != task.level || cell !in target.range || pending == null) {
                 bmp?.recycle()
             } else if (bmp != null) {
                 pending.add(cell, bmp)
+                postInvalidateOnAnimation()
             } else {
                 // 高清失败时不抹掉可读底图；同一档不立即无限重试。
                 failedDetail.getOrPut(task.page) { mutableSetOf() }.add(task.level)
@@ -1000,7 +1058,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         openingPage = null
         pdfLayout = null; originalRatios = null; marks = emptyMap(); onPageTap = null; report = null; pageCount = 0
         parsed = null; selection = null; fixedGlyph = null; pendingAnchor = null
-        onShowTools = null; onFirstPaint = null
+        onShowTools = null; onFirstPaint = null; onViewportChanged = null
         onPageLongPress = null; onReaderMotion = null; onSelectionChanged = null
         loading.show("")
         clearRasterState()

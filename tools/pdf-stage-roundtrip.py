@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the Reader, Form, Organizer, SAF export and Sharesheet on one test emulator.
+"""Replay the v2.1 workspace, Organizer, SAF export and Sharesheet on one test emulator.
 Usage: python3 -I tools/pdf-stage-roundtrip.py emulator-5580 APK_DIR NEW_EVIDENCE_DIR
 Uses the installed synthetic share receiver from app-debug-androidTest.apk. Never targets hardware.
 """
@@ -43,9 +43,6 @@ for name in ['app-debug.apk','app-debug-androidTest.apk']:
 shell('input','keyevent','KEYCODE_WAKEUP'); shell('wm','dismiss-keyguard'); shell('svc','power','stayon','true')
 out = f'/sdcard/Download/{uid}'
 shell('mkdir','-p',out)
-call('push',str(fx),'/sdcard/Download/')
-for image in ('stage-proof-portrait.jpg','stage-proof-landscape.png'):
-    shell('am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Download/pdf-stage/'+image)
 app='cn.yuegou.app'
 shell('run-as',app,'mkdir','-p','cache/finished-outputs')
 with source.open('rb') as file:
@@ -57,9 +54,6 @@ result = run(adb, 'app', a.report/'ui.txt', 'cn.yuegou.app.StageRegistrationUi',
 if not result['ok']:
     (a.report/'failed-view.png').write_bytes(call('exec-out','screencap','-p'))
     sys.exit(1)
-for name in ['photo','order']:
-    value=call('exec-out','run-as',app,'cat',f'cache/stage-{name}.png')
-    if value.startswith(b'\x89PNG'): (a.report/f'{name}.png').write_bytes(value)
 files=shell('ls',out).splitlines(); assert len(files)==1 and files[0].endswith('.pdf'),files
 call('pull',out+'/'+files[0],a.report/'edited.pdf')
 for attempt in range(40):
@@ -67,7 +61,7 @@ for attempt in range(40):
     if shared.startswith(b'%PDF-') and len(shared) >= source.stat().st_size: break
     time.sleep(.25)
 (a.report/'shared-original.pdf').write_bytes(shared)
-cmd=['swift',str(root/'tools/verify-pdf-stage.swift'),'candidate',str(source),str(a.report/'edited.pdf'),str(a.report/'shared-original.pdf'),'报名甲',str(a.report/'external-render')]
+cmd=['swift',str(root/'tools/verify-pdf-stage.swift'),'candidate',str(source),str(a.report/'edited.pdf'),str(a.report/'shared-original.pdf'),str(a.report/'external-render')]
 assert (a.report/'shared-original.pdf').read_bytes() == source.read_bytes()
 if not a.defer_pdfkit:
     with (a.report/'pdfkit.txt').open('w') as f: subprocess.run(cmd,stdout=f,check=True)

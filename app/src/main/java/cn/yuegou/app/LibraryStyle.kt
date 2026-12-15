@@ -36,15 +36,13 @@ internal enum class Skin(val title: String, val art: Int, val ink: Color, val ac
         Color(0xfffffaf0), Color(0xffffdfca), Color(0xffba6035), Color(0xffedaa63))
 }
 
-internal data class LibraryStyle(val name: String = "研码文库", val skin: Skin? = Skin.PINE, val simple: Boolean = false)
+internal data class LibraryStyle(val name: String = "研码文库", val skin: Skin = Skin.PINE)
 private val skinKey = stringPreferencesKey("librarySkin")
 private val titleKey = stringPreferencesKey("libraryTitle")
-private val simpleKey = booleanPreferencesKey("librarySimple")
 internal fun Preferences.libraryStyle(): LibraryStyle {
     val id = this[skinKey]
-    val skin = if (id == "LEGACY" || (id == null && this[themeKey] != null)) null
-        else Skin.entries.find { it.name == id } ?: Skin.PINE
-    return LibraryStyle(this[titleKey] ?: "研码文库", skin, this[simpleKey] ?: false)
+    val skin = Skin.entries.find { it.name == id } ?: Skin.PINE
+    return LibraryStyle(this[titleKey] ?: "研码文库", skin)
 }
 internal fun validTitle(raw: String): Boolean {
     val value = raw.trim()
@@ -64,7 +62,7 @@ internal fun validTitle(raw: String): Boolean {
 
 @Composable internal fun LibraryTheme(style: LibraryStyle, content: @Composable () -> Unit) {
     val skin = style.skin
-    val scheme = if (skin == null) MaterialTheme.colorScheme else {
+    val scheme = run {
         val base = if (skin == Skin.STARS) darkColorScheme() else lightColorScheme()
         base.copy(primary = skin.accent, onPrimary = if (skin == Skin.STARS) skin.paper else Color.White,
             secondaryContainer = skin.soft, onSecondaryContainer = skin.accent, primaryContainer = skin.soft,
@@ -80,7 +78,7 @@ internal fun validTitle(raw: String): Boolean {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun DecorSheet(style: LibraryStyle, change: (LibraryStyle) -> Unit, close: () -> Unit, settings: () -> Unit) {
+@Composable internal fun DecorSheet(style: LibraryStyle, change: (LibraryStyle) -> Unit, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var saving by remember { mutableStateOf(false) }
@@ -105,11 +103,6 @@ internal fun validTitle(raw: String): Boolean {
                     }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("简洁模式", Modifier.weight(1f))
-                Switch(style.simple, { change(style.copy(simple = it)) }, enabled = !saving)
-            }
-            TextButton({ change(style.copy(skin = null)) }, enabled = !saving) { Text("沿用阅读外观") }
             if (failed) Text("未能保存，请重试", color = MaterialTheme.colorScheme.error)
             Button({
                 saving = true
@@ -117,8 +110,7 @@ internal fun validTitle(raw: String): Boolean {
                     try {
                         context.settings.edit {
                             it[titleKey] = style.name.trim()
-                            it[skinKey] = style.skin?.name ?: "LEGACY"
-                            it[simpleKey] = style.simple
+                            it[skinKey] = style.skin.name
                         }
                         close()
                     } catch (e: CancellationException) { throw e }
@@ -126,16 +118,14 @@ internal fun validTitle(raw: String): Boolean {
                     finally { saving = false }
                 }
             }, Modifier.fillMaxWidth(), enabled = valid && !saving) { Text(if (failed) "重试" else "应用") }
-            TextButton({ close(); settings() }, enabled = !saving) { Text("设置 · 来源目录与阅读偏好") }
         }
     }
 }
 
 @Composable internal fun Plank(style: LibraryStyle) {
     val skin = style.skin
-    if (skin != null && !style.simple) Box(Modifier.fillMaxWidth().height(11.dp).shadow(3.dp)
+    Box(Modifier.fillMaxWidth().height(11.dp).shadow(3.dp)
         .background(Brush.verticalGradient(0f to skin.edge, .3f to skin.edge, .33f to skin.wood, 1f to skin.wood.copy(alpha=.8f))))
-    else HorizontalDivider()
 }
 
 @Composable internal fun Binding(name: String, detail: String, seed: String, modifier: Modifier, ribbon: Boolean = false) {

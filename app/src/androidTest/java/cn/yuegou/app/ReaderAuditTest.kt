@@ -43,29 +43,39 @@ class ReaderAuditTest {
     }
 
     private fun click(label: String) = requireNotNull(device.wait(Until.findObject(By.text(label)), timeout)) {
-        "Missing action: $label"
+        "Missing action: $label; foreground=${device.currentPackageName}; controls=" +
+            device.findObjects(By.clickable(true)).mapNotNull { it.text ?: it.contentDescription }.take(20)
     }.click()
 
     private fun pdfView(view: View): PdfView? {
-        if (view is PdfView) return view
-        if (view is ViewGroup) for (i in 0 until view.childCount) pdfView(view.getChildAt(i))?.let { return it }
+        if (view is PdfView) return view.takeIf { it.isAttachedToWindow && it.isShown && it.hasWindowFocus() }
+        if (view is ViewGroup) for (i in view.childCount - 1 downTo 0) pdfView(view.getChildAt(i))?.let { return it }
         return null
     }
 
     // The page transform is used only to locate fixture glyphs. Every mutation goes through
     // a physical pointer gesture or an accessibility click, never a Reader callback or store API.
-    private fun touch(activity: ActivityScenario<MainActivity>, r: ContentRect, hold: Boolean = false) {
+    private fun touch(activity: ActivityScenario<MainActivity>, r: ContentRect, hold: Boolean = false,
+                      replaced: PdfView? = null) {
         device.waitForIdle()
-        val pt = await("First-page glyph not visible: $r") {
-            var result: Point? = null
+        var last: Pair<PdfView, Point>? = null
+        var stableSince = 0L
+        val pt = await("First-page glyph not stable: $r") {
+            var result: Pair<PdfView, Point>? = null
             activity.onActivity { a ->
                 val v = pdfView(a.window.decorView) ?: return@onActivity
+                if (v === replaced || v.pageCount == 0 || v.onFirstPaint != null) return@onActivity
                 val p = v.pageToScreen(1,(r.left+r.right)/2,(r.top+r.bottom)/2) ?: return@onActivity
                 if (p.x !in 0f..v.width.toFloat() || p.y !in 0f..v.height.toFloat()) return@onActivity
                 val xy = IntArray(2); v.getLocationOnScreen(xy)
-                result = Point(xy[0]+p.x.roundToInt(), xy[1]+p.y.roundToInt())
+                result = v to Point(xy[0]+p.x.roundToInt(), xy[1]+p.y.roundToInt())
             }
-            result
+            // Saving publishes the database row before the saved PDF and its review
+            // layer replace the old view. Identical coordinates alone are not stable.
+            val now = SystemClock.uptimeMillis()
+            if (result != last) stableSince = now
+            last = result
+            result?.second?.takeIf { now - stableSince >= (if (replaced == null) 60 else 250) }
         }
         if (hold) device.executeShellCommand("input swipe ${pt.x} ${pt.y} ${pt.x} ${pt.y} ${ViewConfiguration.getLongPressTimeout()+350}")
         else assertTrue(device.click(pt.x, pt.y))
@@ -105,12 +115,12 @@ class ReaderAuditTest {
         }
     }
 
-    private fun shown(label: String) = assertTrue("Missing: $label", device.wait(Until.hasObject(By.text(label)), timeout))
+    private fun shown(label: String) = assertTrue("Missing: $label; foreground=${device.currentPackageName}", device.wait(Until.hasObject(By.text(label)), timeout))
 
     private fun db(id: String) = runBlocking { store.page(id, 1) }
 
     // Toggle chrome on blank paper, never on one of the selected glyphs.
-    private val blank = ContentRect(.50f,.10f,.50f,.10f)
+    private val blank = ContentRect(.50f,.50f,.50f,.50f)
     private fun chrome(reader: ActivityScenario<MainActivity>) {
         device.waitForIdle()
         if (!device.hasObject(By.text("适合宽度"))) touch(reader,blank)
@@ -150,7 +160,7 @@ class ReaderAuditTest {
             chrome(reader)
             val hasSave = device.hasObject(By.text("保存副本"))
             touch(reader, f.rects.first(), true)
-            val canRemove = device.hasObject(By.text("取消 PDF 高亮"))
+            val canRemove = device.wait(Until.hasObject(By.text("取消 PDF 高亮")), timeout)
             val canCreate = device.hasObject(By.text("PDF 高亮"))
             assertTrue("After recreation, staged highlight: save=$hasSave remove=$canRemove create=$canCreate committedRows=${db(f.id).size}",hasSave && canRemove)
         }
@@ -207,16 +217,19 @@ class ReaderAuditTest {
     private fun output(reader: ActivityScenario<MainActivity>) {
         chrome(reader)
         click("更多")
-        click("分享、导出与打印")
+        click("分享、导出与转换")
     }
 
     @Test fun lastSavedVersionIgnoresPendingHighlight() = Fixture().use { f ->
         f.launch().use { reader ->
             touch(reader, f.rects.first(), true)
             click("PDF 高亮")
+            lateinit var original: PdfView
+            reader.onActivity { original = requireNotNull(pdfView(it.window.decorView)) }
             click("保存副本")
-            rows(f.id,"First highlight was not committed") { it.size == 1 }
-            touch(reader, f.rects.last(), true)
+            rows(f.id,"First highlight was not committed") { it.singleOrNull()?.quote == "按" }
+            assertTrue("Save still pending", device.wait(Until.gone(By.text("保存副本")), timeout))
+            touch(reader, f.rects.last(), true, replaced = original)
             click("PDF 高亮")
             output(reader)
             click("输出上次保存的版本")

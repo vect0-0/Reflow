@@ -17,6 +17,13 @@ EXPECTED = {"a.Example#one"}
 
 
 class GateTest(unittest.TestCase):
+    def test_group_requires_every_named_case(self):
+        cases = sorted(plan("app"))[:3]
+        self.assertEqual(plan("app", ",".join(cases)), set(cases))
+        for invalid in ("", "missing#method"):
+            with self.assertRaises(ValueError):
+                plan("app", cases[0] + "," + invalid)
+
     def test_install(self):
         self.assertTrue(installed("Performing Streamed Install\nSuccess\n", 0))
         self.assertFalse(installed("Failure [INSTALL_FAILED_ALREADY_EXISTS]", 0))
@@ -53,7 +60,10 @@ class GateTest(unittest.TestCase):
         for module in ["app", "engine", "storage"]:
             self.assertTrue(plan(module))
         self.assertIn("cn.yuegou.app.PdfAcceptanceTest#selectFixtureInSystemPicker", plan("app"))
-        self.assertNotIn("cn.yuegou.app.StageReimportUi#emittedCopyListsEachMarkOnce", plan("app"))
+        self.assertNotIn("cn.yuegou.app.StageReimportUi#verifyIndependentCopy", plan("app"))
         self.assertEqual(len(plan("app", "cn.yuegou.app.StageReimportUi")), 1)
+        self.assertEqual(len(plan("app", "cn.yuegou.app.StageRegistrationUi")), 1)
+        self.assertIn("cn.yuegou.storage.LibraryTest#unsupportedLibrariesAreNeverClearedOrSilentlyOpened", plan("storage"))
+        self.assertIn("cn.yuegou.storage.LibraryTest#snapshotRefreshKeepsOldVersionOnFailureAndNeverGuessesDuplicateQuote", plan("storage"))
         with self.assertRaises(ValueError):
             plan("app", "cn.yuegou.app.Typo")

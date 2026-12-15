@@ -9,12 +9,16 @@ ROOT = Path(__file__).resolve().parents[1]
 SPECIAL = {
     "cn.yuegou.app.StageRegistrationUi": "pdf-stage-roundtrip.py",
     "cn.yuegou.app.StageReimportUi": "pdf-stage-roundtrip.py",
-    "cn.yuegou.app.StageUpgradeUi": "pdf-stage-upgrade.py",
 }
 STATUS = {"0": "passed", "-1": "error", "-2": "failed", "-3": "ignored", "-4": "assumption"}
 
 
 def plan(module, selector=None):
+    if selector and "," in selector:
+        selections = selector.split(",")
+        if not all(selections):
+            raise ValueError("Empty test selector")
+        return set().union(*(plan(module, item) for item in selections))
     # Use the source checkout, not the installed APK, as the independent test inventory.
     # Current suites have one non-parameterized JUnit 4 class per file. Fail closed
     # if a new test uses a different declaration style.

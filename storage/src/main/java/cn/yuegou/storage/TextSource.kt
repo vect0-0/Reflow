@@ -1,14 +1,11 @@
 package cn.yuegou.storage
 
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
-import java.nio.charset.Charset
-
-private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
+import java.nio.CharBuffer
 
 internal fun candidateFormat(name: String, mime: String?): BookFormat? {
     val type = mime?.substringBefore(';')?.trim()?.lowercase()
@@ -35,35 +32,44 @@ internal data class DecodedDocument(val encoding: String, val text: String) {
     val lines: Int get() = 1 + text.count { it == '\n' }
 }
 
-internal fun InputStream.readDocumentBytes(): ByteArray {
-    val output = ByteArrayOutputStream()
+internal fun InputStream.documentPreview(encoding: String): String {
     val buffer = ByteArray(8192)
-    while (true) {
-        val bytes = read(buffer)
-        if (bytes < 0) break
-        if (bytes > MAX_TEXT_BYTES - output.size()) throw IOException("文本超过 8 MiB，无法完整读取")
-        output.write(buffer,0,bytes)
+    var size = 0
+    while (size < buffer.size) {
+        val n = read(buffer, size, buffer.size - size)
+        if (n < 0) break
+        size += n
     }
-    return output.toByteArray()
+    val sample = decodeDocument(buffer.copyOf(size), encoding, size == buffer.size).text.take(1024)
+    return if (sample.lastOrNull()?.isHighSurrogate() == true) sample.dropLast(1) else sample
 }
 
-internal fun File.readDocument(encoding: String?): DecodedDocument {
-    if (length() > MAX_TEXT_BYTES) throw IOException("文本超过 8 MiB，无法完整读取")
-    return decodeDocument(readBytes(),encoding)
+internal fun encodings(bytes: ByteArray, encoding: String?): List<Pair<String, Int>> {
+    val choices = when {
+        bytes.size >= 2 && bytes[0] == (-1).toByte() && bytes[1] == (-2).toByte() -> listOf("UTF-16LE" to 2)
+        bytes.size >= 2 && bytes[0] == (-2).toByte() && bytes[1] == (-1).toByte() -> listOf("UTF-16BE" to 2)
+        bytes.size >= 3 && bytes[0] == (-17).toByte() && bytes[1] == (-69).toByte() &&
+            bytes[2] == (-65).toByte() -> listOf("UTF-8" to 3)
+        else -> listOf("UTF-8" to 0, "GB18030" to 0)
+    }
+    return choices.filter { encoding == null || encoding.equals(it.first,true) }
 }
 
-internal fun decodeDocument(bytes: ByteArray, encoding: String?): DecodedDocument {
-    val options = listOf("UTF-8","GB18030")
-    require(encoding == null || encoding.uppercase() in options) { "不支持此编码" }
-    if (bytes.isEmpty() || bytes.any { it == 0.toByte() }) throw IOException("文件为空或不是有效文本")
-    for (candidate in options) {
-        if (encoding != null && !candidate.equals(encoding,true)) continue
+internal const val INVALID_ENCODING = "文本编码不匹配，请检查 UTF-8、GB18030 或带字节序标记的 UTF-16"
+
+internal fun decodeDocument(bytes: ByteArray, encoding: String?, partial: Boolean = false): DecodedDocument {
+    for ((candidate, skip) in encodings(bytes, encoding)) {
         val text = try {
-            Charset.forName(candidate).newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+            val result = CharBuffer.allocate(bytes.size)
+            val input = ByteBuffer.wrap(bytes,skip,bytes.size-skip)
+            val status = charset(candidate).newDecoder().decode(input,result,!partial)
+            if (status.isError) status.throwException()
+            result.flip()
+            result.toString()
         } catch (_: CharacterCodingException) { continue }
-        val normalized = text.removePrefix("\uFEFF").replace("\r\n","\n").replace('\r','\n')
-        if (normalized.isEmpty()) throw IOException("文件为空")
+        val normalized = text.replace("\r\n","\n").replace('\r','\n')
+        if (normalized.isEmpty() || '\u0000' in text) throw IOException("文件为空或不是有效文本")
         return DecodedDocument(candidate,normalized)
     }
-    throw IOException("文本编码不匹配，请检查 UTF-8 或 GB18030 预览")
+    throw IOException(INVALID_ENCODING)
 }

@@ -9,10 +9,18 @@ class DiscussionProjectionTest {
     private fun root(id: String, page: Int, vararg lines: ContentRect, kind: String="discussion") =
         NativeMark(id,page,kind,lines.toList(),"正文",0)
 
-    @Test fun wideReaderReservesOnlyOneSidebarDuringDiscussion() {
-        assertTrue(showPageSidebar(true,true,false))
-        assertFalse(showPageSidebar(true,true,true))
-        assertFalse(showPageSidebar(false,true,false))
+    @Test fun samePagePanRetainsCropCoordinatesAndMode() {
+        val crop = PdfRegion(.05f, .1f, .96f, .82f)
+        val view = cn.yuegou.engine.ReaderViewport(42, .67f, .32f, 2.5)
+        val first = view.toPosition(crop)
+        val second = view.copy(x = .75f).toPosition(crop)
+        assertNotEquals(first, second)
+        assertEquals(.75f, second.x, .0001f)
+        assertEquals("free", second.mode)
+        assertEquals(view.copy(x=.75f), second.toViewport())
+        assertEquals(crop, PdfRegion(second.left, second.top, second.right, second.bottom))
+        assertEquals("whole", view.copy(fitWholePage=true).toPosition(crop).mode)
+        assertEquals("width", cn.yuegou.engine.ReaderViewport(42,.5f,0f,1.0).toPosition(crop).mode)
     }
 
     @Test fun horizontalPanAndCropKeepMultilineAnchorAtVisibleLine() {

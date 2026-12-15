@@ -51,15 +51,15 @@ class WorkshopAssemblyTest {
         PDDocument.load(out).use { doc ->
             assertEquals(listOf("A-2", "B-1", "A-1"), doc.pages.map { it.cosObject.getString("SourceID") })
             assertEquals(listOf(90, 270, 180), doc.pages.map { it.rotation })
-            val fields = workshopFields(doc).associateBy { it.info.value }
+            val fields = doc.documentCatalog.getAcroForm(null).fieldTree.filterIsInstance<PDTextField>().associateBy { it.value }
             assertEquals(setOf("A", "B"), fields.keys)
-            assertNotEquals(fields.getValue("A").info.name, fields.getValue("B").info.name)
-            val aWidgets = fields.getValue("A").field.widgets
+            assertNotEquals(fields.getValue("A").fullyQualifiedName, fields.getValue("B").fullyQualifiedName)
+            val aWidgets = fields.getValue("A").widgets
             assertEquals(setOf(doc.getPage(0), doc.getPage(2)), aWidgets.map { it.page }.toSet())
-            val widget = fields.getValue("B").field.widgets.single()
+            val widget = fields.getValue("B").widgets.single()
             assertSame(doc.getPage(1).annotations.single().cosObject, widget.cosObject)
             assertTrue(widget.isPrinted)
-            assertTrue((fields.getValue("B").field as PDTextField).defaultAppearance.contains("W2_1_Helv"))
+            assertTrue(fields.getValue("B").defaultAppearance.contains("W2_1_Helv"))
         }
     }
 

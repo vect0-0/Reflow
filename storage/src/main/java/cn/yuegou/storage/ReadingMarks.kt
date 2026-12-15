@@ -11,6 +11,13 @@ data class PageNote(val page: Int, val text: String)
 class ReadingMarks(context: Context) {
     private val catalog = LibraryCatalog.get(context)
 
+    suspend fun unmappedBookmarks(bookId: String): List<Pair<Long, Int>> = withContext(Dispatchers.IO) {
+        catalog.readableDatabase.rawQuery("""SELECT revision,page FROM unmapped_bookmarks
+            WHERE book_id=? ORDER BY revision DESC,page""", arrayOf(bookId)).use { c ->
+            buildList { while (c.moveToNext()) add(c.getLong(0) to c.getInt(1)) }
+        }
+    }
+
     suspend fun bookmarks(bookId: String): List<Int> = withContext(Dispatchers.IO) {
         catalog.readableDatabase.rawQuery("SELECT page FROM bookmarks WHERE book_id=? ORDER BY page", arrayOf(bookId)).use { rows ->
             buildList { while (rows.moveToNext()) add(rows.getInt(0)) }

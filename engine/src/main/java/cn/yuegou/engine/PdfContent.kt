@@ -49,6 +49,7 @@ data class BookSearchResult(val hits: List<ContentSelection>, val hasText: Boole
                             val snippets: List<String> = emptyList())
 
 internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () -> Unit,
+    progress: ((BookSearchResult, Int) -> Unit)? = null,
     extract: (P, Int) -> ContentPage): BookSearchResult {
     val hits = mutableListOf<ContentSelection>()
     val snippets = mutableListOf<String>()
@@ -76,6 +77,9 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
             failed++
         }
         checkActive()
+        if (progress != null && (index % 8 == 0 || hits.size == 100)) {
+            progress(BookSearchResult(hits.toList(), hasText, failed, snippets.toList()), index + 1)
+        }
         if (hits.size == 100) break
     }
     return BookSearchResult(hits, hasText, failed, snippets)

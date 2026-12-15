@@ -2,10 +2,16 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.plugin.compose
 android {
  namespace = "cn.yuegou.app"
  compileSdk = 36
- defaultConfig { minSdk = 26; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"; applicationId = "cn.yuegou.app"; targetSdk = 36; versionCode = 4; versionName = "2.0" }
+ defaultConfig { minSdk = 26; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"; applicationId = "cn.yuegou.app"; targetSdk = 36; versionCode = 5; versionName = "2.1" }
  buildFeatures { compose = true }
 }
 dependencies {
+ implementation("ru.noties:jlatexmath-android:0.2.0")
+ implementation("com.squareup.okhttp3:okhttp:4.12.0")
+ implementation("org.jsoup:jsoup:1.21.2")
+ implementation("org.commonmark:commonmark:0.25.0")
+ implementation("org.commonmark:commonmark-ext-gfm-tables:0.25.0")
+ implementation("com.tom-roush:pdfbox-android:2.0.27.0")
  testImplementation("junit:junit:4.13.2")
  androidTestImplementation("androidx.test.ext:junit:1.3.0")
  androidTestImplementation("androidx.test:runner:1.7.0")

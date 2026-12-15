@@ -3,7 +3,6 @@ package cn.yuegou.engine
 import android.content.Context
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.cos.*
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.*
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.graphics.blend.BlendMode
@@ -36,7 +35,7 @@ object PdfAnnotations {
     // /NM belongs to the PDF producer and is only required to be unique within a page.
     // Remember our identity even when a full save or a page move renumbers PDF objects.
     private const val ID = "ReflowMarkID"
-    private val subtypes = mapOf("highlight" to "Highlight", "discussion" to "Underline", "note" to "Text", "reply" to "Text", "ink" to "Ink")
+    private val subtypes = mapOf("highlight" to "Highlight", "discussion" to "Underline", "note" to "Text", "ink" to "Ink")
     private fun kind(dict: COSDictionary): String? = when (dict.getNameAsString(COSName.SUBTYPE)) {
         "Highlight" -> "highlight"
         "Underline" -> "discussion".takeIf { !dict.getString("Contents").isNullOrBlank() && dict.containsKey(COSName.QUADPOINTS) }
@@ -119,8 +118,7 @@ object PdfAnnotations {
         } finally { staging?.delete() }
     }
 
-    private fun open(file: File, password: String) = PDDocument.load(file, password,
-        MemoryUsageSetting.setupMainMemoryOnly(32L * 1024 * 1024))
+    private fun open(file: File, password: String) = PdfBoxSource.open(file, password)
 
     private class Source(val id: String, val page: Int, val array: COSArray, val dict: COSDictionary,
         val kind: String, val geom: CropGeometry) {
@@ -271,7 +269,7 @@ object PdfAnnotations {
             require(m.id.isNotBlank() && m.kind in subtypes && m.page in 1..doc.numberOfPages) { "无效批注或页码" }
             require(m.kind != "highlight" || m.body == null) { "高亮不含评论" }
             require(m.kind != "discussion" || !m.body.isNullOrBlank()) { "讨论缺少正文" }
-            require((m.kind == "reply") == (m.parentId != null)) { "回复缺少父批注" }
+            require(m.parentId == null) { "不支持写入关联批注" }
             known[m.id]?.let { require(it.page == m.page && it.kind == m.kind && it.id in catalog.marks) { "批注页码或类型不匹配" } }
             remaining[m.id] = m
         }
@@ -298,20 +296,6 @@ object PdfAnnotations {
                 val array = page.cosObject.getCOSArray(COSName.ANNOTS) ?: COSArray().also { page.cosObject.setItem(COSName.ANNOTS,it) }
                 array.add(dict)
             }
-        }
-        for (m in changed.filter { it.kind == "reply" }) {
-            val visited = hashSetOf(m.id)
-            var cursor = m
-            while (cursor.kind == "reply") {
-                val parent = requireNotNull(remaining[cursor.parentId]) { "找不到回复的父批注" }
-                require(parent.page == m.page && visited.add(parent.id)) { "回复关系循环或跨页" }
-                require(parent.kind in setOf("discussion","note","reply") || catalog.marks[cursor.id]?.parentId == parent.id) { "回复的父批注类型无效" }
-                cursor = parent
-            }
-            // If conversion was skipped for a locked legacy root, its original Highlight is
-            // still the native reply target and the read projection maps it to the same ID.
-            val target = dictionaries[m.parentId] ?: catalog.legacy.entries.single { it.value.id == m.parentId }.key.dict
-            dictionaries.getValue(m.id).setItem(IRT,target)
         }
         val discard = removed.mapNotNullTo(hashSetOf()) { dictionaries[it] }
         discard += discard.mapNotNull { it.getCOSDictionary(POPUP) }
@@ -357,7 +341,7 @@ object PdfAnnotations {
         require(geom.width > 0 && geom.height > 0) { "无效 PDF 裁框" }
         val rects = mark.rects.ifEmpty { if (mark.kind == "note") listOf(ContentRect(.02f,.02f,.06f,.06f)) else emptyList() }
         require(rects.all { it.left in 0f..1f && it.right in 0f..1f && it.top in 0f..1f && it.bottom in 0f..1f && it.left < it.right && it.top < it.bottom }) { "无效批注位置" }
-        require(mark.kind in setOf("ink","reply") || rects.isNotEmpty()) { "缺少高亮位置" }
+        require(mark.kind == "ink" || rects.isNotEmpty()) { "缺少高亮位置" }
         // Readers (including Acrobat) expect Z-order: top-left, top-right, bottom-left, bottom-right.
         var quads = rects.flatMap { r -> listOf(geom.user(r.left,r.top), geom.user(r.right,r.top), geom.user(r.left,r.bottom), geom.user(r.right,r.bottom)) }
         val originalQuads = dict.numbers("QuadPoints")
@@ -384,7 +368,7 @@ object PdfAnnotations {
         dict.setString(ID,mark.id)
         if (!dict.containsKey(COSName.NM)) dict.setString("NM",mark.id)
         dict.setItem("P",page)
-        if (mark.kind == "reply") setReplyFlags(dict) else dict.setInt("F",dict.getInt("F",0) or 4)
+        dict.setInt("F",dict.getInt("F",0) or 4)
         if (old == null || old.author != mark.author) dict.setUnicode("T",mark.author)
         if (old == null || old.quote != mark.quote) dict.setUnicode("ReflowQuote",mark.quote)
         if (old == null || old.createdAt != mark.createdAt) dict.setMarkCreationTime(mark.createdAt)

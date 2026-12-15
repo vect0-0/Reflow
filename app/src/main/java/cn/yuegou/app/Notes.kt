@@ -32,10 +32,12 @@ import kotlinx.coroutines.*
 import java.io.IOException
 
 private fun sourceLine(book: Book, note: PersonalNote): String {
-    val title = book.name.replace(Regex("(?i)(https?://[^\\s?#]+)[?#]\\S+"), "$1").replace('\n',' ')
+    val title = cleanUrls(book.name).replace('\n',' ')
     val location = when {
+        note.page == null && book.format != BookFormat.PDF -> "原文已更新，无法准确定位"
         note.page == null -> "原页已移除"
         book.format == BookFormat.PDF -> "PDF 第 "+note.page+" 页"
+        note.endPage != null && note.endPage != note.page -> "第 "+note.page+"–"+note.endPage+" 段"
         else -> "第 "+note.page+" 段"
     }
     return "$title · $location"
@@ -286,12 +288,11 @@ private class EditorState : ViewModel() {
     }
 }
 
-private val sensitiveLink = Regex("(?i)(https?://[^\\s?#]+)[?#][^\\s)]+")
 
 // Escape user content as plain text; an imported quote must not become an active
 // image or raw HTML when the exported file is opened in a Markdown viewer.
 private fun String.plainMarkdown(): String = buildString {
-    for (char in this@plainMarkdown.replace(sensitiveLink, "$1")) {
+    for (char in cleanUrls(this@plainMarkdown)) {
         when (char) {
             '<' -> append("&lt;")
             '>' -> append("&gt;")

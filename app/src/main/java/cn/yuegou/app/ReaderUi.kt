@@ -5,9 +5,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 internal data class ReaderUiState(val bars: Boolean = false, val navigation: Boolean = false)
-internal fun showPageSidebar(wide: Boolean, navigation: Boolean, discussionOpen: Boolean) = wide && navigation && !discussionOpen
 
 internal class ReaderUi {
+    private val interactions = MutableStateFlow(0)
+    val activity = interactions.asStateFlow()
+    fun touch() = interactions.update { it + 1 }
     private val state = MutableStateFlow(ReaderUiState())
     val flow = state.asStateFlow()
     fun tap() = state.update { if (it.navigation) it.copy(navigation = false) else it.copy(bars = !it.bars) }

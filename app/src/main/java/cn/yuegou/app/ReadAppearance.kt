@@ -94,7 +94,7 @@ internal fun AppearanceHost(activity: ComponentActivity, appearance: ReadAppeara
                         onValueChange = setWarm), verticalAlignment = Alignment.CenterVertically) {
                         Text("暖色护眼", Modifier.weight(1f)); Switch(appearance.warm, onCheckedChange = null)
                     }
-                    Text("校色时请选择原色并关闭护眼。导出和打印始终保留原色。", style = MaterialTheme.typography.bodySmall)
+                    Text("校色时请选择原色并关闭护眼。导出始终保留原色。", style = MaterialTheme.typography.bodySmall)
                 }
             }, confirmButton = { TextButton(onClick = { open = false }) { Text("完成") } })
         }

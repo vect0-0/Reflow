@@ -52,15 +52,13 @@ public class PdfAcceptanceTest {
     private void shelf() { get(By.desc("添加资料")); device.waitForIdle(); }
 
     private void removePrompt() {
-        // 仅操作夹具对应的菜单，不触碰书架中的其他文档。
-        UiObject2 recent = device.findObject(By.desc("继续阅读：" + FILE));
-        if (recent != null) recent.longClick();
-        else {
-        BySelector menu = By.desc("更多操作：" + FILE);
-        UiObject2 match = get(menu);
-        assertEquals("Ambiguous fixture menu", 1, device.findObjects(menu).size());
-        match.click();
-        }
+        // 「添加资料」先于书架数据出现；等夹具本身，不能提前选定菜单分支。
+        BySelector entry = By.pkg(app.getPackageName()).desc(Pattern.compile(
+                "^(?:继续阅读：|打开：|更多操作：)" + Pattern.quote(FILE) + "$"));
+        UiObject2 match = get(entry);
+        assertEquals("Ambiguous fixture entry", 1, device.findObjects(entry).size());
+        if (("更多操作：" + FILE).equals(match.getContentDescription())) match.click();
+        else match.longClick();
         text("从书架移除").click();
         get(By.textContains("《" + FILE + "》"));
         text("取消");
@@ -98,7 +96,7 @@ public class PdfAcceptanceTest {
             device.click(device.getDisplayWidth() * 4 / 5, device.getDisplayHeight() / 2);
             device.wait(Until.hasObject(By.text("适合宽度")), 1400);
         }
-        assertTrue("Reader toolbar was not shown", device.hasObject(By.text("适合宽度")));
+        assertTrue("Reader toolbar was not shown; foreground=" + device.getCurrentPackageName(), device.hasObject(By.text("适合宽度")));
         if (!device.wait(Until.hasObject(By.text(label)), TIMEOUT)) {
             UiObject2 count = device.findObject(By.text(Pattern.compile("[0-9]+ / [0-9]+")));
             fail("Expected reader page " + label + "; observed " + (count == null ? "no counter" : count.getText()));
@@ -217,7 +215,7 @@ public class PdfAcceptanceTest {
         get(By.textStartsWith("第 12 页 · ")).click();
         readerPage("12 / 15");
         text("更多").click();
-        text("分享、导出与打印").click();
+        text("分享、导出与转换").click();
         text("PDF 文件工具");
         text("导出原件").click();
         get(By.pkg(Pattern.compile(".*\\.documentsui")).depth(0));

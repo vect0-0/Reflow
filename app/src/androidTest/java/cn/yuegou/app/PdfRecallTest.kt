@@ -16,6 +16,7 @@ import cn.yuegou.engine.PdfView
 import cn.yuegou.storage.Book
 import cn.yuegou.storage.Library
 import cn.yuegou.storage.PersonalNote
+import cn.yuegou.storage.PdfPosition
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -68,10 +69,48 @@ class PdfRecallTest {
         override fun close() { library.remove(book.id); file.delete() }
     }
 
+    @Test fun samePagePanReopensAtOriginalCropAndScale() {
+        Fixture().use { a ->
+            val position = PdfPosition(42, 2.5f, .61f, .42f, .08f, .06f, .96f, .91f, "free")
+            library.markOpened(a.book)
+            library.progress(a.book, position)
+            ActivityScenario.launch(MainActivity::class.java).use { activity ->
+                fun openAt(x: Float) {
+                    requireNotNull(device.wait(Until.findObject(By.descStartsWith("继续阅读：")), 12000)).click()
+                    await("Page 42 viewport was not restored") {
+                        var ok = false
+                        activity.onActivity { host ->
+                            val view = pdf(host.window.decorView) ?: return@onActivity
+                            val anchor = view.captureViewport() ?: return@onActivity
+                            if (anchor.page == 42 && kotlin.math.abs(anchor.x - x) < .001f &&
+                                kotlin.math.abs(anchor.y - position.y) < .001f && anchor.zoom == 2.5) {
+                                val left = view.pageToScreen(42, position.left, position.top)!!
+                                val right = view.pageToScreen(42, position.right, position.bottom)!!
+                                ok = kotlin.math.abs((right.x - left.x) - view.width * 2.5f) <= 1f
+                            }
+                        }
+                        ok
+                    }
+                }
+                openAt(.61f)
+                activity.onActivity { host ->
+                    val view = requireNotNull(pdf(host.window.decorView))
+                    view.restoreViewport(requireNotNull(view.captureViewport()).copy(x = .74f))
+                }
+                await("Same-page motion did not update SQLite") {
+                    library.pdfPosition(a.book)?.let { kotlin.math.abs(it.x - .74f) < .001f } == true
+                }
+                device.pressBack()
+                openAt(.74f)
+            }
+        }
+    }
+
     @Test fun secondOccurrenceReturnsToNotesAndResumesOnlyOnConfirmation() {
         Fixture().use { a -> Fixture().use { b ->
             library.markOpened(a.book.id)
-            library.progress(a.book.id,42)
+            val position = PdfPosition(42, 2.5f, .70f, .42f, .08f, .06f, .96f, .91f, "free")
+            library.progress(a.book, position)
             library.markOpened(b.book.id)
             val before = library.reopen(a.book.id)
             val hits = PdfContentSession(app,a.file).use { session ->
@@ -102,6 +141,7 @@ class PdfRecallTest {
                 node("返回").click()
                 node(note.body)
                 assertEquals(before, library.reopen(a.book.id))
+                assertEquals(position, library.pdfPosition(before))
                 assertEquals(b.book.id, library.list().first().id)
                 locate()
                 node("从这里继续读").click()

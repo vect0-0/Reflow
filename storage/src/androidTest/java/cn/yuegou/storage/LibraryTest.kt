@@ -44,6 +44,65 @@ class LibraryTest {
 
     private suspend fun import(file: File) = library.importPdf(Uri.fromFile(file))
 
+    @Test fun manualReencodingAndIndexRepairPreserveOriginalAndByteAnchors() = runBlocking {
+        val source = File(sources,"encoding.txt")
+        source.writeText("跨界定位x suffix\nsecond\nthird")
+        val uri = Uri.fromFile(source)
+        val first = library.collect(uri, encoding = "GB18030")
+        assertEquals("GB18030",library.collect(uri).encoding)
+        val from = library.textIndex(first).use { it[1].text.indexOf("suffix") }
+        assertTrue(from > 6)
+        library.progress(first,1,from)
+        val marks = ReadingMarks(app)
+        marks.setBookmark(first.id,2,true)
+        library.saveNote(PersonalNote(first.id,1,first.revision,body="same bytes",quote="suffix\nsecond",
+            start=from,end=6,endPage=2))
+        library.saveNote(PersonalNote(first.id,1,first.revision,body="changed text",start=0,end=1))
+        val fixed = library.collect(uri,encoding = "UTF-8")
+        assertEquals(first.itemId,fixed.itemId)
+        assertEquals(first.revision + 1,fixed.revision)
+        assertEquals(first.lastOpened,fixed.lastOpened)
+        assertEquals("UTF-8",fixed.encoding)
+        assertEquals(6,fixed.offset)
+        assertEquals(fixed.revision,library.collect(uri,encoding = "UTF-8").revision)
+        library.saveNote(PersonalNote(fixed.id,2,fixed.revision,body="unable to confirm",quote="other",start=0,end=5))
+        // Simulate an outdated count paired with an evicted or damaged index.
+        LibraryCatalog.get(app).writableDatabase.execSQL("UPDATE books SET pages=2 WHERE id=?",arrayOf(first.id))
+        val repaired = library.reopen(first.id)
+        assertEquals(3,repaired.pages)
+        assertEquals(6,repaired.offset)
+        assertEquals(fixed.revision + 1,repaired.revision)
+        assertEquals(listOf(2),marks.bookmarks(first.id))
+        val notes = library.notes(first.id)
+        val mapped = notes.single { it.body == "same bytes" }
+        assertEquals(1,mapped.page)
+        assertEquals(2,mapped.endPage)
+        assertEquals(6,mapped.start)
+        assertEquals(repaired.revision,mapped.revision)
+        assertNull(notes.single { it.body == "changed text" }.page)
+        assertNull(notes.single { it.body == "unable to confirm" }.page)
+        assertArrayEquals(source.readBytes(),library.file(repaired).readBytes())
+        assertThrows(IllegalStateException::class.java) { library.progress(first,1,0) }
+        Unit
+    }
+
+    @Test fun reencodingDoesNotCollapseTwoBlockBookmarksOrMoveParagraphNotes() = runBlocking<Unit> {
+        val source = File(sources, "block-boundary.txt")
+        source.writeText("x".repeat(4094) + "中中")
+        val uri = Uri.fromFile(source)
+        val old = library.collect(uri, encoding = "UTF-8")
+        val marks = ReadingMarks(app)
+        marks.setBookmark(old.id, 1, true)
+        marks.setBookmark(old.id, 2, true)
+        library.saveNote(PersonalNote(old.id, 2, old.revision, body = "second block"))
+        val current = library.collect(uri, encoding = "GB18030")
+        assertEquals(listOf(1), marks.bookmarks(current.id))
+        assertEquals(listOf(old.revision to 2), marks.unmappedBookmarks(current.id))
+        val note = library.notes(current.id).single()
+        assertEquals("second block", note.body)
+        assertNull(note.page)
+    }
+
     private fun locked(source: File, outputName: String, restricted: Boolean): File {
         com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(app)
         val output = File(sources, outputName)
@@ -118,42 +177,39 @@ class LibraryTest {
         assertTrue(marks.notes(book.id).isEmpty())
     }
 
-    @Test fun upgradeV4PreservesLegacyRowsAndDoesNotInventAnchors() {
-        val db = android.database.sqlite.SQLiteDatabase.create(null)
-        db.use {
-            it.execSQL("CREATE TABLE books(id TEXT PRIMARY KEY,name TEXT,pages INTEGER,opened INTEGER,encrypted INTEGER)")
-            it.execSQL("CREATE TABLE roots(uri TEXT PRIMARY KEY,name TEXT)")
-            it.execSQL("CREATE TABLE page_notes(book_id TEXT,page INTEGER,body TEXT)")
-            it.execSQL("INSERT INTO books VALUES('old','旧书',4,9,0)")
-            it.execSQL("INSERT INTO page_notes VALUES('old',2,'无锚点')")
-            LibraryCatalog.get(app).onUpgrade(it,4,5)
-            it.rawQuery("SELECT opened,opened_at FROM books",null).use { c -> assertTrue(c.moveToFirst()); assertEquals(9,c.getInt(0)); assertTrue(c.isNull(1)) }
-            it.rawQuery("SELECT body FROM page_notes",null).use { c -> assertTrue(c.moveToFirst()); assertEquals("无锚点",c.getString(0)) }
-            it.rawQuery("SELECT id FROM annotations",null).use { c -> assertFalse(c.moveToFirst()) }
-            it.execSQL("INSERT INTO annotations VALUES('old','a',2,0,1,'x',zeroblob(16),NULL,11,12)")
-            LibraryCatalog.get(app).onUpgrade(it,5,6)
-            it.rawQuery("SELECT quote,updated,color FROM annotations WHERE id='a'",null).use { c -> assertTrue(c.moveToFirst()); assertEquals("x",c.getString(0)); assertEquals(12,c.getInt(1)); assertTrue(c.isNull(2)) }
-            it.rawQuery("SELECT id FROM book_sources",null).use { c -> assertFalse(c.moveToFirst()) }
+    @Test fun unsupportedLibrariesAreNeverClearedOrSilentlyOpened() {
+        android.database.sqlite.SQLiteDatabase.create(null).use { db ->
+            db.execSQL("CREATE TABLE books(id TEXT PRIMARY KEY,name TEXT)")
+            db.execSQL("INSERT INTO books VALUES('old','旧书')")
+            val helper = LibraryCatalog.get(app)
+            assertThrows(IllegalStateException::class.java) { helper.onUpgrade(db, 8, 12) }
+            assertThrows(IllegalStateException::class.java) { helper.onDowngrade(db, 13, 12) }
+            db.rawQuery("SELECT name FROM books", null).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("旧书", c.getString(0))
+            }
         }
     }
 
-    @Test fun upgradeV7SplitsCommentsWithoutRekeyingHighlightsOrInventingBylines() {
-        android.database.sqlite.SQLiteDatabase.create(null).use { db ->
-            db.execSQL("CREATE TABLE annotations(book_id TEXT,id TEXT,page INTEGER,start INTEGER,end INTEGER,quote TEXT,boxes BLOB,body TEXT,created INTEGER,updated INTEGER,color INTEGER,PRIMARY KEY(book_id,id))")
-            db.execSQL("INSERT INTO annotations VALUES('book','original',2,14,16,'原句',zeroblob(16),'旧评论',11,12,?)",arrayOf(0x66559933))
-            db.execSQL("INSERT INTO annotations VALUES('book','plain',2,0,1,'x',zeroblob(16),NULL,5,6,NULL)")
-            LibraryCatalog.get(app).onUpgrade(db,7,8)
-            val rows = db.rawQuery("SELECT $ANNOTATION_COLUMNS FROM annotations ORDER BY id",null).use { c ->
-                buildMap { while (c.moveToNext()) { val row = c.storedTextAnnotation(); put(row.id,row) } }
-            }
-            assertEquals(setOf("original","legacy-discussion:original","plain"),rows.keys)
-            val highlight = rows.getValue("original"); val root = rows.getValue("legacy-discussion:original")
-            assertNull(highlight.body); assertEquals("highlight",highlight.kind); assertEquals(0x66559933,highlight.color)
-            assertEquals("discussion",root.kind); assertEquals("旧评论",root.body); assertEquals("原句",root.quote)
-            assertEquals(14,root.start); assertEquals(16,root.end); assertEquals(11L,root.created); assertEquals(12L,root.updated)
-            assertArrayEquals(highlight.boxes,root.boxes); assertNull(root.author); assertNull(root.parentId)
-            assertNull(rows.getValue("plain").color)
-        }
+    @Test fun viewportSurvivesPanAndReorderButDoesNotFollowDeletedPage() = runBlocking {
+        val book = import(pdf("article.pdf", 3))
+        val a = PdfPosition(3, 2.5f, .51f, .58f, .05f, .1f, .96f, .97f, "free")
+        val b = a.copy(x = .82f)
+        library.progress(book, a)
+        library.progress(book, b)
+        assertEquals(b, Library(app).pdfPosition(library.reopen(book.id)))
+        val store = WorkingPdfStore(app)
+        val stage = store.stage(book)
+        pdf("new.pdf", 2).copyTo(stage, overwrite = true)
+        store.publish(book, 0, stage, 2, emptyList(), listOf(3, 1))
+        val next = library.reopen(book.id)
+        assertEquals(b.copy(page = 1), library.pdfPosition(next))
+        assertNotEquals(book.digest, next.digest)
+        assertThrows(IllegalStateException::class.java) { library.progress(book, a) }
+        val removed = store.stage(next)
+        pdf("removed.pdf", 1).copyTo(removed, overwrite = true)
+        store.publish(next, 1, removed, 1, emptyList(), listOf(2))
+        assertNull(library.pdfPosition(library.reopen(book.id)))
     }
 
     @Test fun workingRevisionsKeepOriginalsAndRemapAllReadingState() = runBlocking {
@@ -177,7 +233,7 @@ class LibraryTest {
         val edits = AnnotationEditSession()
         val added = edits.add(3, 0, 1, "y", listOf(box))
         val initial = store.current(book)
-        assertEquals(WorkingPdf(library.file(book.id), 0, 3), initial)
+        assertEquals(WorkingPdf(library.file(book.id), 0, 3, book.digest), initial)
         val stage = store.stage(book)
         val unrelatedStage = store.stage(book)
         assertNotEquals(stage, unrelatedStage)
@@ -262,21 +318,17 @@ class LibraryTest {
         assertEquals("x",annotation.page(book.id,2).single().quote)
     }
 
-    @Test fun sourceReverificationHandlesAbsentAndChangedMetadata() = runBlocking {
-        val source = pdf("metadata.pdf",1)
-        val id = Uri.fromFile(source).toString()
-        val db = LibraryCatalog.get(app).writableDatabase
-        for ((modified,size,expected) in listOf(Triple(source.lastModified(),source.length(),true),
-            Triple(null,source.length(),false), Triple(source.lastModified(),null,false), Triple(null,null,false),
-            Triple(source.lastModified()+1,source.length(),false), Triple(source.lastModified(),source.length()+1,false))) {
-            val book = import(source)
-            invalidateUnverifiedSource(db,id,modified,size)
-            assertEquals(expected,library.list().single { it.id == book.id }.sources.isNotEmpty())
-        }
-        import(source)
-        db.execSQL("UPDATE book_sources SET modified=NULL WHERE id=?",arrayOf(id))
-        invalidateUnverifiedSource(db,id,source.lastModified(),source.length())
-        assertTrue(library.list().single().sources.isEmpty())
+    @Test fun reimportOfSameBytesNeverReplacesTheLocalOriginal() = runBlocking<Unit> {
+        val source = pdf("a.pdf", 2)
+        val first = import(source)
+        val local = library.file(first.id)
+        val inode = android.system.Os.stat(local.path).st_ino
+        import(source.copyTo(File(sources, "different.pdf")))
+        assertEquals(inode, android.system.Os.stat(local.path).st_ino)
+        assertTrue(source.delete())
+        assertEquals(first.id, library.reopen(first.id).id)
+        local.appendText("changed")
+        assertThrows(IOException::class.java) { library.reopen(first.id) }
     }
 
     @Test fun identityOrderingProgressAndRemoval() = runBlocking {
@@ -312,16 +364,14 @@ class LibraryTest {
         assertTrue(fresh.list().isEmpty())
     }
 
-    @Test fun verifiedSourceSharesFavoriteAndRebindsWhenBytesChange() = runBlocking {
-        val flags = DirectoryLibrary(app); val source = pdf("mutable.pdf",1); val id = Uri.fromFile(source).toString()
-        flags.setFavorite(id,true)
-        val first = import(source)
-        assertTrue(first.id in flags.favoriteIds()); assertEquals(source.lastModified(),first.modifiedAt)
-        flags.setFavorite(id,false); assertFalse(first.id in flags.favoriteIds())
-        val changed = import(pdf("mutable.pdf",2)); assertNotEquals(first.id,changed.id)
-        assertEquals(listOf(id),changed.sources.map { it.id }); assertTrue(library.list().single { it.id==first.id }.sources.isEmpty())
-        flags.setFavorite(id,true); assertTrue(changed.id in flags.favoriteIds()); assertFalse(first.id in flags.favoriteIds())
-        flags.setFavorite(id,false)
+    @Test fun replacedSourceDoesNotTransferFavoriteOrOverwriteOriginal() = runBlocking {
+        val first = import(pdf("mutable.pdf", 1))
+        library.setFavorite(first.id, true)
+        val second = import(pdf("mutable.pdf", 2))
+        assertNotEquals(first.id, second.id)
+        assertEquals(1, library.reopen(first.id).pages)
+        assertEquals(setOf(first.id), library.favoriteIds())
+        assertEquals(2, library.list().size)
     }
 
     @Test fun anchoredAnnotationHasStableIdentityAcrossEditsAndRejectsInvalidGeometry() = runBlocking {
@@ -393,22 +443,15 @@ class LibraryTest {
         library.remove(book.id); assertTrue(store.page(book.id, 2).isEmpty())
     }
 
-    @Test fun favoritesPersistAcrossInstancesAndAreIndependentOfHiddenState() = runBlocking {
-        val id = "content://test.documents/document/same-name"
-        val indexed = DirectoryLibrary(app)
-        try {
-            indexed.setHidden(id, true)
-            indexed.setFavorite(id, true)
-            val fresh = DirectoryLibrary(app)
-            assertTrue(id in fresh.favoriteIds())
-            fresh.setHidden(id, false)
-            assertTrue(id in indexed.favoriteIds())
-            fresh.setFavorite(id, false)
-            assertFalse(id in indexed.favoriteIds())
-        } finally {
-            indexed.setHidden(id, false)
-            indexed.setFavorite(id, false)
-        }
+    @Test fun favoritesPersistAcrossInstancesAndAreIndependentOfTopics() = runBlocking {
+        val book = import(pdf("favorite.pdf", 1))
+        val topic = library.addTopic("收藏隔离")
+        library.setFavorite(book.id, true)
+        library.setTopics(book.itemId, setOf(topic.id))
+        library.deleteTopic(topic.id)
+        assertTrue(book.id in Library(app).favoriteIds())
+        Library(app).setFavorite(book.id, false)
+        assertFalse(book.id in library.favoriteIds())
     }
 
     @Test fun cancellationDuringDeliveryDiscardsTemporaryCopy() = runBlocking {
@@ -508,36 +551,45 @@ class LibraryTest {
         assertFalse(dir.exists())
     }
 
-    @Test fun upgradeV8IsAtomicAndDoesNotRekeyBooksOrCopyAnnotations() {
-        android.database.sqlite.SQLiteDatabase.create(null).use { db ->
-            db.setForeignKeyConstraintsEnabled(true)
-            db.execSQL("""CREATE TABLE books(id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,pages INTEGER,
-                opened INTEGER,encrypted INTEGER,opened_at INTEGER,revision INTEGER,working_asset TEXT,position INTEGER)""")
-            db.execSQL("CREATE TABLE book_sources(id TEXT PRIMARY KEY,book_id TEXT REFERENCES books(id),name TEXT,modified INTEGER,size INTEGER)")
-            db.execSQL("CREATE TABLE annotations(book_id TEXT REFERENCES books(id),id TEXT,body TEXT)")
-            db.execSQL("INSERT INTO books VALUES('old','研究',8,5,0,900,2,'saved-123.pdf',4)")
-            db.execSQL("INSERT INTO book_sources VALUES('source','old','alias.pdf',0,10)")
-            db.execSQL("INSERT INTO annotations VALUES('old','comment','旧讨论')")
-            val helper = LibraryCatalog.get(app)
-            assertThrows(IOException::class.java) {
-                db.transaction {
-                    helper.onUpgrade(db, 8, 10)
-                    throw IOException("interrupted")
-                }
-            }
-            db.rawQuery("SELECT name FROM sqlite_master WHERE name='items'", null).use { assertFalse(it.moveToNext()) }
-            db.transaction { helper.onUpgrade(db, 8, 10) }
-            db.rawQuery("""SELECT item_id,b.revision,b.working_asset,b.position,b.opened,b.opened_at,i.title,s.name,a.body
-                FROM items i JOIN books b ON i.book_id=b.id JOIN book_sources s ON s.book_id=b.id JOIN annotations a ON a.book_id=b.id""",
-                null).use { c ->
-                assertTrue(c.moveToFirst())
-                assertEquals(listOf("old","2","saved-123.pdf","4","5","900","研究","alias.pdf","旧讨论"),
-                    (0..8).map { c.getString(it) })
-                assertFalse(c.moveToNext())
-            }
-            db.rawQuery("SELECT id FROM personal_notes", null).use { assertFalse(it.moveToNext()) }
-            db.rawQuery("PRAGMA foreign_key_check", null).use { assertFalse(it.moveToNext()) }
+    @Test fun snapshotRefreshKeepsOldVersionOnFailureAndNeverGuessesDuplicateQuote() {
+        val link = library.addLink("https://example.org/paper", "测试")
+        val stage = File(sources, "staged")
+        fun prepare(text: String): File {
+            stage.mkdirs()
+            File(stage, "body.md").writeText(text)
+            return stage
         }
+        library.setFavorite(link.id, true)
+        val web = library.publishSnapshot(link, prepare("第一段\n甲乙\n丙丁"), listOf("图一"))
+        assertEquals(BookFormat.WEB, web.format)
+        assertEquals(listOf("图一"), web.missing)
+        assertTrue(web.id in Library(app).favoriteIds())
+        val initial = library.saveNote(PersonalNote(web.id, 2, web.revision, "记录", "乙\n丙", 1, 1, endPage = 3))
+        library.progress(web, 2, 1)
+        val marks = ReadingMarks(app)
+        runBlocking { marks.setBookmark(web.id, 2, true) }
+        assertThrows(IOException::class.java) { library.publishSnapshot(web, prepare(""), emptyList()) }
+        assertEquals("第一段\n甲乙\n丙丁", library.file(web).readText())
+        assertEquals(initial, library.notes().single())
+        val moved = library.publishSnapshot(web, prepare("新增\n第一段\n甲乙\n丙丁"), emptyList())
+        assertEquals(web.itemId, moved.itemId)
+        assertEquals(link.url, moved.url)
+        assertEquals(3, moved.page)
+        assertEquals(1, moved.offset)
+        assertEquals(3, library.notes().single().page)
+        assertEquals(4, library.notes().single().endPage)
+        assertEquals(listOf(3), runBlocking { marks.bookmarks(web.id) })
+        assertThrows(IllegalStateException::class.java) { library.progress(web, 1) }
+        assertThrows(IllegalStateException::class.java) { library.textIndex(web).close() }
+        val ambiguous = library.publishSnapshot(moved, prepare("甲乙\n丙丁\n甲乙\n丙丁"), emptyList())
+        assertNull(library.notes().single().page)
+        assertEquals(initial.body, library.notes().single().body)
+        assertEquals(listOf(moved.revision to 3), runBlocking { marks.unmappedBookmarks(web.id) })
+        assertTrue(ambiguous.missing.isEmpty())
+        assertEquals(0L, ambiguous.opened)
+        val file = library.file(ambiguous)
+        assertTrue(library.remove(ambiguous.id))
+        assertFalse(file.exists())
     }
 
     @Test fun linkConflictRequiresConsentAndPreservesRecencyTopicsAndFavorites() = runBlocking {
@@ -550,13 +602,17 @@ class LibraryTest {
             assertEquals(0L, book.opened)
             library.markOpened(book.id)
             library.progress(book.id, 2)
-            DirectoryLibrary(app).setFavorite(link.id, true)
+            library.setFavorite(link.id, true)
             val before = library.list()
             assertThrows(LinkConflictException::class.java) {
                 runBlocking { library.collect(source, linkItemId = link.itemId) }
             }
             assertEquals(before, library.list())
-            val merged = library.collect(source, linkItemId = link.itemId, merge = true)
+            assertThrows(LinkConflictException::class.java) {
+                runBlocking { library.collect(source, linkItemId = link.itemId, merge = true, expectedMergeId = "stale") }
+            }
+            assertEquals(before, library.list())
+            val merged = library.collect(source, linkItemId = link.itemId, merge = true, expectedMergeId = book.id)
             assertEquals(link.itemId, merged.itemId)
             assertEquals(link.url, merged.url)
             assertEquals(book.id, merged.id)
@@ -564,7 +620,7 @@ class LibraryTest {
             assertEquals(2, merged.page)
             assertEquals(before.first().opened, merged.opened)
             assertEquals(merged, Library(app).list().single())
-            assertTrue(merged.id in DirectoryLibrary(app).favoriteIds())
+            assertTrue(merged.id in library.favoriteIds())
             library.addToTopics(setOf(merged.itemId), setOf(a.id), remove = true)
             assertEquals(setOf(b.id), library.list().single().topicIds)
             library.deleteTopic(b.id)
@@ -613,7 +669,7 @@ class LibraryTest {
         assertEquals(BookFormat.MARKDOWN, book.format)
         assertEquals("GB18030", book.encoding)
         assertArrayEquals(bytes,library.file(book.id).readBytes())
-        assertEquals(source.replace("\r\n","\n"), library.text(book))
+        assertEquals(source.replace("\r\n","\n"), library.textIndex(book).use { index -> (1..index.size).joinToString("\n") { index[it].text } })
         library.progress(book.id,2,3)
         val note = PersonalNote(book.id,2,0,"思考","甲乙",3,5)
         val sql = LibraryCatalog.get(app).writableDatabase

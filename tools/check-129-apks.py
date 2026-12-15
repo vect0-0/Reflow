@@ -18,10 +18,14 @@ for variant, filename in [('debug', 'app-debug.apk'), ('release', 'app-release-u
     manifest = subprocess.check_output([tools/'aapt', 'dump', 'xmltree', apk, 'AndroidManifest.xml'], text=True)
     if "package: name='cn.yuegou.app'" not in info or "sdkVersion:'26'" not in info:
         raise SystemExit(f'{variant}: unexpected package/minSdk')
-    if any(p in manifest for p in ['android.permission.INTERNET', 'android.permission.MANAGE_EXTERNAL_STORAGE', 'android.permission.WRITE_EXTERNAL_STORAGE']):
-        raise SystemExit(f'{variant}: unexpected network/storage permission')
-    if ('AcceptanceDocumentsProvider' in manifest) != (variant == 'debug'):
-        raise SystemExit(f'{variant}: incorrect test provider boundary')
+    if "versionName='2.1'" not in info or "android.permission.INTERNET" not in manifest:
+        raise SystemExit(f'{variant}: expected v2.1 offline fetching capability')
+    if any('android.permission.' + p in manifest for p in
+           ['MANAGE_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE', 'READ_EXTERNAL_STORAGE', 'READ_MEDIA_']):
+        raise SystemExit(f'{variant}: unexpected storage permission')
+    for provider in ['AcceptanceDocumentsProvider', 'FixtureProvider']:
+        if (provider in manifest) != (variant == 'debug'):
+            raise SystemExit(f'{variant}: incorrect {provider} boundary')
     if variant == 'debug':
         subprocess.run([tools/'apksigner', 'verify', '--min-sdk-version', '26', apk], check=True)
     print(variant, apk.relative_to(ROOT), apk.stat().st_size, 'bytes', 'sha256='+hashlib.sha256(apk.read_bytes()).hexdigest())

@@ -4,38 +4,59 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-internal class LibraryCatalog private constructor(private val context: Context) : SQLiteOpenHelper(context, NAME, null, 10) {
+internal class LibraryCatalog private constructor(context: Context) :
+    SQLiteOpenHelper(context, NAME, null, 12, {
+        // Android 默认处理会删除损坏数据库。书架包含唯一的用户记录，必须保留以便恢复。
+        throw IllegalStateException("书架数据库损坏，已保留原数据，请先备份并检查")
+    }) {
     override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE books (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, pages INTEGER NOT NULL, opened INTEGER NOT NULL, encrypted INTEGER NOT NULL DEFAULT 0)")
-        addDiscoveryAndMarks(db)
+        addReadingMarks(db)
         addHighlights(db)
         addLinkedReading(db)
         addAnnotationColor(db)
         addWorkingState(db)
-        addDiscussions(db)
+        addNativeMetadata(db)
         addCleanup(db)
         addItems(db)
+        addVersions(db)
+        addSnapshotHistory(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1 until newVersion && newVersion in 5..10) { "不支持的书架版本" }
-        if (oldVersion == 1) addDiscoveryAndMarks(db)
-        if (oldVersion < 3) addHighlights(db)
-        if (oldVersion < 4) db.execSQL("ALTER TABLE books ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0")
-        if (oldVersion < 5) addLinkedReading(db)
-        if (oldVersion < 6 && newVersion >= 6) addAnnotationColor(db)
-        if (oldVersion < 7 && newVersion >= 7) {
-            addWorkingState(db)
-            val legacy = context.getSharedPreferences("library_positions", Context.MODE_PRIVATE)
-            for ((id, page) in legacy.all) {
-                if (page is Int) db.execSQL("UPDATE books SET position=MAX(1,MIN(pages,?)) WHERE id=?", arrayOf(page,id))
-            }
-        }
-        if (oldVersion < 8 && newVersion >= 8) addDiscussions(db)
-        if (oldVersion < 9 && newVersion >= 9) addCleanup(db)
-        if (oldVersion < 10 && newVersion >= 10) addItems(db)
+        check(oldVersion in 10..11 && newVersion == 12) { UNSUPPORTED }
+        if (oldVersion == 10) addVersions(db)
+        addSnapshotHistory(db)
+    }
+
+    private fun addSnapshotHistory(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE unmapped_bookmarks(
+            book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL,page INTEGER NOT NULL,PRIMARY KEY(book_id,revision,page))""")
+        db.execSQL("""CREATE TABLE retired_snapshots(
+            book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            folder TEXT NOT NULL,PRIMARY KEY(book_id,folder))""")
+    }
+
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        error(UNSUPPORTED)
+    }
+
+    private fun addVersions(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE books ADD COLUMN digest TEXT")
+        db.execSQL("ALTER TABLE books ADD COLUMN local_length INTEGER")
+        db.execSQL("ALTER TABLE books ADD COLUMN local_modified INTEGER")
+        db.execSQL("ALTER TABLE personal_notes ADD COLUMN end_page INTEGER")
+        db.execSQL("""CREATE TABLE pdf_positions(
+            book_id TEXT PRIMARY KEY NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL, page INTEGER NOT NULL, zoom REAL NOT NULL,
+            x REAL NOT NULL,y REAL NOT NULL,l REAL NOT NULL,t REAL NOT NULL,r REAL NOT NULL,b REAL NOT NULL,
+            mode TEXT NOT NULL,gap REAL NOT NULL)""")
+        db.execSQL("""CREATE TABLE snapshots(
+            book_id TEXT PRIMARY KEY NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            folder TEXT NOT NULL, missing TEXT NOT NULL)""")
     }
 
     private fun addCleanup(db: SQLiteDatabase) =
@@ -68,17 +89,10 @@ internal class LibraryCatalog private constructor(private val context: Context) 
         check(db.rawQuery("PRAGMA foreign_key_check", null).use { !it.moveToFirst() }) { "书架迁移关联异常" }
     }
 
-    private fun addDiscussions(db: SQLiteDatabase) {
+    private fun addNativeMetadata(db: SQLiteDatabase) {
         db.execSQL("ALTER TABLE annotations ADD COLUMN kind TEXT NOT NULL DEFAULT 'highlight'")
         db.execSQL("ALTER TABLE annotations ADD COLUMN author TEXT")
         db.execSQL("ALTER TABLE annotations ADD COLUMN parent_id TEXT")
-        // This prefix is the on-disk contract shared with engine.legacyDiscussionId.
-        db.execSQL("""INSERT INTO annotations(book_id,id,page,start,end,quote,boxes,body,created,updated,color,kind)
-            SELECT book_id,'legacy-discussion:' || id,page,start,end,quote,boxes,body,created,updated,color,'discussion'
-            FROM annotations WHERE body IS NOT NULL AND kind='highlight'""")
-        db.execSQL("UPDATE annotations SET body=NULL, color=COALESCE(color,?) WHERE kind='highlight' AND body IS NOT NULL",
-            arrayOf(0x777F90EC)) // Original fallback for a v7 highlight with a comment.
-        db.execSQL("CREATE INDEX annotations_parent ON annotations(book_id,parent_id)")
     }
 
     private fun addWorkingState(db: SQLiteDatabase) {
@@ -90,7 +104,6 @@ internal class LibraryCatalog private constructor(private val context: Context) 
     private fun addAnnotationColor(db: SQLiteDatabase) = db.execSQL("ALTER TABLE annotations ADD COLUMN color INTEGER")
 
     private fun addLinkedReading(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE folders(root TEXT NOT NULL REFERENCES roots(uri) ON DELETE CASCADE, path TEXT NOT NULL, PRIMARY KEY(root,path))")
         db.execSQL("ALTER TABLE books ADD COLUMN opened_at INTEGER")
         db.execSQL("CREATE TABLE book_sources (id TEXT PRIMARY KEY NOT NULL, book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE, name TEXT NOT NULL, modified INTEGER, size INTEGER)")
         db.execSQL("CREATE INDEX sources_book ON book_sources(book_id)")
@@ -107,13 +120,7 @@ internal class LibraryCatalog private constructor(private val context: Context) 
         db.execSQL("CREATE INDEX highlights_page ON highlights(book_id,page)")
     }
 
-    private fun addDiscoveryAndMarks(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE roots (uri TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL)")
-        db.execSQL("""CREATE TABLE indexed_pdfs (
-            root TEXT NOT NULL REFERENCES roots(uri) ON DELETE CASCADE,
-            id TEXT NOT NULL, uri TEXT NOT NULL, name TEXT NOT NULL, folder TEXT NOT NULL,
-            size INTEGER, modified INTEGER, PRIMARY KEY(root, id))""")
-        // Hidden/favorite state belongs to the document identity, not the current scan snapshot.
+    private fun addReadingMarks(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE item_flags (id TEXT PRIMARY KEY NOT NULL, hidden INTEGER NOT NULL, favorite INTEGER NOT NULL)")
         db.execSQL("""CREATE TABLE bookmarks (
             book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE, page INTEGER NOT NULL,
@@ -124,6 +131,7 @@ internal class LibraryCatalog private constructor(private val context: Context) 
     }
 
     companion object {
+        private const val UNSUPPORTED = "不支持此书架版本，已保留原数据，请使用原版本打开"
         private const val NAME = "library.db"
         val lock = Any()
         private val instances = mutableMapOf<String, LibraryCatalog>()

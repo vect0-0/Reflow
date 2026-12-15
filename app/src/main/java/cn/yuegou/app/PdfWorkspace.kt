@@ -42,34 +42,27 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
         for ((id, mark) in pending) if (mark == null) remove(id) else put(id, mark)
     }.values.toList()
     fun editable(mark: NativeMark) = !saving && !source.readOnlyOriginal && !mark.locked &&
-        (!source.encrypted || mark.id in index || mark.id in newRows)
+        !source.encrypted && mark.kind != "reply" && native.none { it.parentId == mark.id }
     fun newPaper(): File = temporary("review-paper-")
     private fun temporary(prefix: String) = File.createTempFile(prefix, ".pdf", ctx.cacheDir).also(owned::add)
     fun loaded(marks: List<NativeMark>) { native = marks }
 
-    fun highlight(selection: ContentSelection, color: Int): NativeMark = selected(selection, "highlight", null, null, color)
+    fun highlight(selection: ContentSelection, color: Int): NativeMark = selected(selection, "highlight", null, color)
 
-    fun discuss(selection: ContentSelection, body: String, author: String?): NativeMark =
-        selected(selection, "discussion", body, author, InkColors.overlay(null, true))
+    fun annotate(selection: ContentSelection, body: String): NativeMark =
+        selected(selection, "discussion", body, InkColors.overlay(null, true))
 
-    private fun selected(selection: ContentSelection, kind: String, body: String?, author: String?, color: Int): NativeMark {
+    private fun selected(selection: ContentSelection, kind: String, body: String?, color: Int): NativeMark {
         require(selection.page in 1..pages && selection.end > selection.start && selection.start >= 0 && selection.bands.isNotEmpty())
         require(kind != "discussion" || !body.isNullOrBlank())
         val mark = NativeMark(UUID.randomUUID().toString(), selection.page, kind, selection.bands, body,
-            color, author = author, createdAt = System.currentTimeMillis(), quote = selection.text)
+            color, createdAt = System.currentTimeMillis(), quote = selection.text)
         return add(mark, selection.start, selection.end)
-    }
-
-    fun reply(root: NativeMark, body: String, author: String?): NativeMark {
-        require(body.isNotBlank() && root.kind in setOf("discussion", "note"))
-        check(visible().any { it.id == root.id && it.page == root.page && it.kind == root.kind }) { "讨论已不存在" }
-        val mark = NativeMark(UUID.randomUUID().toString(), root.page, "reply", emptyList(), body, root.color,
-            author = author, createdAt = System.currentTimeMillis(), parentId = root.id)
-        return add(mark, 0, 0)
     }
 
     private fun add(mark: NativeMark, start: Int, end: Int): NativeMark {
         checkIdle()
+        check(!source.encrypted && !source.readOnlyOriginal) { "此资料不允许写入批注" }
         val time = requireNotNull(mark.createdAt)
         newRows[mark.id] = TextAnnotation(mark.id, mark.page, start, end, mark.quote.orEmpty(), mark.boxes(),
             mark.body, time, time, mark.color, mark.kind, mark.author, mark.parentId)
@@ -91,16 +84,7 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
             if (base[id] == after) pending.remove(id) else pending[id] = after
             if (after == null) newRows.remove(id)
         }
-        if (replacement == null && mark.kind in setOf("discussion", "note", "reply")) {
-            val children = visible.values.filter { it.kind == "reply" }.groupBy { it.parentId }
-            val queue = ArrayDeque(listOf(mark.id))
-            val seen = hashSetOf(mark.id)
-            while (queue.isNotEmpty()) for (child in children[queue.removeFirst()].orEmpty()) {
-                if (!editable(child)) return
-                if (seen.add(child.id)) queue.addLast(child.id)
-            }
-            for (id in seen) change(id, null)
-        } else change(mark.id, replacement)
+        change(mark.id, replacement)
     }
 
     /** Compute the PDF diff from the actual input, independently of asynchronous paper loading.
@@ -213,10 +197,8 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
 
     private suspend fun commit(position: Int?) {
         var rows = editedRows().values.toList()
-        if (source.encrypted) {
-            check(preview == null)
-            versions.saveEncrypted(source, WorkspaceAnnotations(committed, rows))
-        } else {
+        check(!source.encrypted)
+        run {
             val prepared = materialize()
             // A workshop may drop, move, rotate or duplicate pages and may discard annotations.
             // Bind retained index entries to their actual embedded identity and resulting geometry.
@@ -227,9 +209,10 @@ internal class PdfWorkspace private constructor(private val ctx: Context, val so
             } }
             val edit = WorkspaceAnnotations(committed, rows)
             val expected = saved.revision; val count = pages; val map = previous
+            val turns = workshop?.staged?.pages?.map { it.turn }.orEmpty()
             val next = withContext(Dispatchers.IO) {
                 val temp = versions.stage(source)
-                try { prepared.copyTo(temp, overwrite = true); versions.publish(source, expected, temp, count, emptyList(), map, edit, position, stagedBookmarks) }
+                try { prepared.copyTo(temp, overwrite = true); versions.publish(source, expected, temp, count, emptyList(), map, edit, position, stagedBookmarks, rotations = turns) }
                 finally { temp.delete() }
             }
             // Preserve the visibility filtering of reviewPaper while the new reader opens.

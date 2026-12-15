@@ -29,11 +29,6 @@ for key in window_animation_scale transition_animation_scale animator_duration_s
 done
 (cd apks && sha256sum -c SHA256SUMS)
 cp apks/SHA256SUMS evidence/
-if [[ "$FULL" == true ]]; then
-  python3 -IB tools/pdf-stage-upgrade.py "$serial" apks/v8.apk apks apks/app-debug-androidTest.apk evidence/upgrade
-  # Only this ephemeral CI process created the emulator and installed these synthetic rows.
-  adb -s "$serial" shell pm clear cn.yuegou.app | grep -x Success
-fi
 python3 -IB tools/pdf-stage-device.py "$serial" apks evidence/basic
 if [[ "$FULL" == true ]]; then
   python3 -IB tools/pdf-stage-roundtrip.py "$serial" apks evidence/roundtrip --defer-pdfkit

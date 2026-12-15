@@ -3,7 +3,6 @@ package cn.yuegou.engine
 import android.content.Context
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.cos.COSDictionary
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.*
 import com.tom_roush.pdfbox.pdmodel.interactive.action.*
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink
@@ -22,7 +21,7 @@ class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeabl
     companion object {
         fun open(context: Context, file: File, password: String = ""): PdfBoxContent {
             PDFBoxResourceLoader.init(context.applicationContext)
-            return PdfBoxContent(PDDocument.load(file,password,MemoryUsageSetting.setupMainMemoryOnly(32L * 1024 * 1024)))
+            return PdfBoxContent(PdfBoxSource.open(file, password))
         }
     }
     val pageCount = doc.numberOfPages
@@ -52,7 +51,19 @@ class PdfBoxContent internal constructor(private val doc: PDDocument) : Closeabl
     @Synchronized fun search(query: String, checkActive: () -> Unit = {}): BookSearchResult {
         check(permissions.extract) { "文档不允许提取文字" }
         checkActive()
-        return searchPages(doc.pages, query, checkActive) { p, n -> extractText(p, n, emptyList()) }
+        return indexedSearch(query, checkActive, null, null)
+    }
+
+    internal fun indexedSearch(query: String, checkActive: () -> Unit, cache: PdfDiskCache?,
+                               progress: ((BookSearchResult, Int) -> Unit)?): BookSearchResult {
+        check(permissions.extract) { "文档不允许提取文字" }
+        val index = cache?.takeUnless { doc.isEncrypted }
+        return searchPages(doc.pages, query, checkActive, progress) { p, n ->
+            val text = index?.text(n)
+            val known = text?.let { ContentPage(n, it, emptyList(), emptyList()) }
+            if (known != null && known.search(query, 1).isEmpty()) known
+            else extractText(p, n, emptyList()).also { if (text == null) index?.saveText(n, it.text) }
+        }
     }
 
     @Synchronized fun page(number: Int): ContentPage {

@@ -7,6 +7,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -83,10 +85,11 @@ internal fun sharedLinks(text: String): List<String> =
     var encoding by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var conflict by remember { mutableStateOf<Book?>(null) }
-    var merging by remember { mutableStateOf(false) }
+    var merging by remember { mutableStateOf<String?>(null) }
     var locked by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
     var job by remember { mutableStateOf<Job?>(null) }
+    var offline by remember { mutableStateOf<Book?>(null) }
     val busy = job != null
     LaunchedEffect(uri) {
         if (uri == null) return@LaunchedEffect
@@ -100,10 +103,11 @@ internal fun sharedLinks(text: String): List<String> =
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = "无法读取文件名，请检查授权" }
     }
-    fun save(merge: Boolean) {
+    fun save(merge: Boolean, download: Boolean = false) {
         if (job != null) return
         error = null
-        merging = merge || merging
+        if (merge) merging = conflict?.id
+        conflict = null
         val selectedTopics = ids
         job = scope.launch(start = CoroutineStart.LAZY) {
             val chars = if (locked) password.toCharArray() else null
@@ -113,16 +117,20 @@ internal fun sharedLinks(text: String): List<String> =
                     if (uri == null) {
                         val url = requireNotNull(selected)
                         library.addLink(url, title.trim().ifEmpty { URI(url).host }, topicIds = selectedTopics)
-                    } else library.collect(uri, chars, linkItemId = request.link?.itemId, merge = merging,
+                    } else library.collect(uri, chars, linkItemId = request.link?.itemId, merge = merging != null, expectedMergeId = merging,
                         encoding = encoding, title = title.trim().takeUnless { it.isBlank() || it == source }, topicIds = selectedTopics)
                 }
-                done(result)
+                if (download && result.format == BookFormat.LINK) offline = result else done(result)
             } catch (e: CancellationException) { throw e }
             catch (e: LinkConflictException) { conflict = e.existing }
             catch (e: PdfPasswordException) { locked = true; error = if (e.wrongPassword) "密码不正确" else "需要打开密码" }
             catch (e: Exception) { error = e.localizedMessage ?: "导入失败，请重新选择" }
             finally { chars?.fill(0.toChar()); job = null }
         }.also { it.start() }
+    }
+    offline?.let { link ->
+        OfflineDialog(link, library, { done(link) }, done)
+        return
     }
     if (locked && conflict == null) {
         AlertDialog(onDismissRequest = { if (!busy) close() },
@@ -136,7 +144,15 @@ internal fun sharedLinks(text: String): List<String> =
         return
     }
     AlertDialog(onDismissRequest = { if (!busy) close() }, modifier = Modifier.imePadding(),
-        title = { Text(if (request.link != null) "关联本地文件" else if (uri == null) "保存链接" else "添加资料") },
+        title = {
+            val label = if (request.link != null) "关联本地文件" else if (uri == null) "仅保存链接" else "添加资料"
+            if (uri == null && request.text.isNotBlank()) {
+                // A shared URL is ready for review; don't let the IME cover the actions.
+                val heading = remember { FocusRequester() }
+                Text(label, Modifier.focusRequester(heading).focusable())
+                LaunchedEffect(request) { heading.requestFocus() }
+            } else Text(label)
+        },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (uri == null) {
                 OutlinedTextField(address, { address = it }, label = { Text("网址或分享文字") }, maxLines = 3)
@@ -148,9 +164,11 @@ internal fun sharedLinks(text: String): List<String> =
                     }
                 }
             }
+            if (uri == null) TextButton({ save(false, true) }, enabled = !busy && selected != null) { Text("保存离线") }
+            else if (source.isNotBlank()) Text("格式 · " + source.substringAfterLast('.', "自动识别").uppercase())
             OutlinedTextField(title, { title = it }, label = { Text("显示名") }, singleLine = true)
             if (uri != null && source.substringAfterLast('.').lowercase() in listOf("txt","md","markdown")) {
-                Row { listOf("UTF-8", "GB18030").forEach { name ->
+                Row(Modifier.horizontalScroll(rememberScrollState())) { listOf("UTF-8", "GB18030", "UTF-16LE", "UTF-16BE").forEach { name ->
                     FilterChip(encoding == name, { encoding = name }, { Text(name) })
                 } }
                 val preview by produceState("自动识别编码", encoding) {
@@ -178,7 +196,7 @@ internal fun sharedLinks(text: String): List<String> =
     conflict?.let { book ->
         AlertDialog({ conflict = null }, title = { Text("已有相同文件") },
             text = { Text("合并《"+book.name+"》的本地文件、分类、笔记和进度到此链接，保留原网址。") },
-            confirmButton = { TextButton({ conflict = null; save(true) }) { Text("合并") } },
+            confirmButton = { TextButton({ save(true) }) { Text("合并") } },
             dismissButton = { TextButton({ conflict = null }) { Text("取消") } })
     }
 }

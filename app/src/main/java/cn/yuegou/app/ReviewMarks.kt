@@ -27,24 +27,11 @@ internal fun reviewPages(marks: List<NativeMark>): Map<Int, List<NativeMark>> = 
         { m -> m.rects.minWithOrNull(compareBy({ it.top }, { it.left }))?.left ?: Float.MAX_VALUE }, { it.id }))
     .groupBy { it.page }
 
-internal fun reviewReplyCounts(roots: List<NativeMark>, replies: List<NativeMark>): Map<String, Int> {
-    val children = replies.groupBy { it.parentId }
-    return roots.associate { root ->
-        val pending = ArrayDeque<String>().apply { add(root.id) }
-        val seen = mutableSetOf(root.id)
-        while (pending.isNotEmpty()) {
-            children[pending.removeFirst()].orEmpty().forEach { if (seen.add(it.id)) pending.addLast(it.id) }
-        }
-        root.id to seen.size - 1
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ReviewMarks(marks: List<NativeMark>, close: () -> Unit, jump: (NativeMark) -> Unit,
-    editable: (NativeMark) -> Boolean, update: (NativeMark, NativeMark?) -> Unit, replies: List<NativeMark> = emptyList()) {
+    editable: (NativeMark) -> Boolean, update: (NativeMark, NativeMark?) -> Unit) {
     var removing by remember { mutableStateOf<NativeMark?>(null) }
     val pages = remember(marks) { reviewPages(marks) }
-    val counts = remember(marks, replies) { reviewReplyCounts(marks, replies) }
     Dialog(onDismissRequest = close) {
         Surface(shape = MaterialTheme.shapes.large) {
             Column(Modifier.fillMaxWidth().heightIn(max = 660.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -68,11 +55,11 @@ internal fun reviewReplyCounts(roots: List<NativeMark>, replies: List<NativeMark
                                 Text("第 ${mark.page} 页 · $kind", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                                 mark.quote?.takeIf(String::isNotBlank)?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium) }
                                 mark.body?.takeIf(String::isNotBlank)?.let { Text(it, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium) }
-                                if (mark.isThread()) Text("${mark.byline()} · ${counts[mark.id] ?: 0} 条回复", style = MaterialTheme.typography.bodySmall,
+                                if (mark.isThread()) Text("${mark.byline()}", style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (mark.locked) Text("此批注已锁定", style = MaterialTheme.typography.bodySmall)
-                            if (editable(mark) && !mark.isThread()) TextButton(onClick = { removing = mark }) { Text("删除") }
+                            if (editable(mark)) TextButton(onClick = { removing = mark }) { Text("删除") }
                             HorizontalDivider()
                         }
                     }

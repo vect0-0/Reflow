@@ -8,16 +8,14 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
-import java.io.OutputStream
 
 class PasswordBoundaryTest {
     private val limit = 16 * 1024 * 1024
     private val ctx get() = InstrumentationRegistry.getInstrumentation().targetContext
 
-    @Test fun encryptedOriginalAtLimitOpensAndOneExtraByteIsRefused() {
+    @Test fun encryptedOriginalOpensBeyondPrevious16MiBLimit() {
         PDFBoxResourceLoader.init(ctx)
         val file = File.createTempFile("password-limit-", ".pdf", ctx.cacheDir)
         try {
@@ -43,33 +41,30 @@ class PasswordBoundaryTest {
                     out.write(pdf, trailerOffset, pdf.size - trailerOffset)
                 }
                 assertEquals(length.toLong(), file.length())
-                if (length == limit) {
-                    val (fd, encrypted) = PasswordReader.open(ctx, file, "reader".toCharArray())
-                    fd.use { PdfRenderer(it).use { renderer -> assertEquals(1, renderer.pageCount) } }
-                    check(encrypted)
-                } else {
-                    val error = assertThrows(PdfPolicyException::class.java) {
-                        PasswordReader.open(ctx, file, "reader".toCharArray()).first.close()
-                    }
-                    check(error.message.orEmpty().contains("加密文档超过"))
-                }
+                val (fd, encrypted) = PasswordReader.open(ctx, file, "reader".toCharArray())
+                fd.use { PdfRenderer(it).use { renderer -> assertEquals(1, renderer.pageCount) } }
+                check(encrypted)
             }
         } finally { file.delete() }
     }
 
-    @Test fun decryptedSinkAdmitsExactly16MiBForSingleAndBulkWrites() {
-        // Directly exercise the distinct sink limit without relying on PDFBox serialization size.
-        val type = Class.forName(PasswordReader::class.java.name + "\$PageBytes")
-        val ctor = type.getDeclaredConstructor().apply { isAccessible = true }
-        val erase = type.getDeclaredMethod("erase").apply { isAccessible = true }
-        val stream = ctor.newInstance() as OutputStream
+    @Test fun encryptedSpillReopensMoreThan16MiBWithoutVisibleScratchFile() {
+        val marker = "文档内容不落盘".toByteArray()
+        val root = File(ctx.cacheDir, "private-buffer").apply { mkdirs() }
         try {
-            val block = ByteArray(65536)
-            repeat(limit / block.size - 1) { stream.write(block) }
-            stream.write(block, 0, block.size - 1)
-            stream.write(0)
-            assertThrows(PdfPolicyException::class.java) { stream.write(1) }
-            assertThrows(PdfPolicyException::class.java) { stream.write(block, 0, 1) }
-        } finally { erase.invoke(stream) }
+            PrivatePdfBuffer(root).use { scratch ->
+                val stream = scratch.createBuffer()
+                val block = ByteArray(65536)
+                repeat(limit / block.size) { stream.write(block) }
+                stream.write(marker)
+                assertEquals(0, root.listFiles()!!.size)
+                stream.seek(0)
+                stream.write(marker)
+                stream.seek(limit.toLong())
+                check(stream.readFully(marker.size).contentEquals(marker))
+                stream.seek(0)
+                check(stream.readFully(marker.size).contentEquals(marker))
+            }
+        } finally { root.delete() }
     }
 }

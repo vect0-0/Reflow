@@ -15,8 +15,7 @@ class ReaderUiTest {
         val pages = reviewPages(listOf(d, b, reply, c, a))
         assertEquals(listOf(2, 10), pages.keys.toList())
         assertEquals(listOf(a, b, c), pages[2])
-        assertEquals(mapOf("left" to 2, "next" to 0), reviewReplyCounts(listOf(a, d),
-            listOf(reply, reply.copy(id = "follow-up", parentId = reply.id), reply.copy(id = "orphan", parentId = "missing"))))
+        assertFalse(pages.values.flatten().contains(reply))
     }
 
     @Test fun sixDistinctNamedColorsAndCustomRgb() {
