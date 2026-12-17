@@ -13,7 +13,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OutputConversionDeviceTest {
-    private val ctx get() = InstrumentationRegistry.getInstrumentation().targetContext
+    internal var ctx = InstrumentationRegistry.getInstrumentation().targetContext
 
     private fun annotatedDocument(): ByteArray {
         fun stream(extra: String, data: String) = "<< $extra /Length ${data.length} >>\nstream\n$data\nendstream"
@@ -44,7 +44,7 @@ class OutputConversionDeviceTest {
                     if (n == 3 && withInk) {
                         val stream = java.io.ByteArrayOutputStream()
                         assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG,100,stream))
-                        deliveryFixture("PDF.png",stream.toByteArray())
+                        deliveryFixture(ctx,"PDF.png",stream.toByteArray())
                     }
                     assertEquals(256, bitmap.width)
                     assertEquals(Color.BLUE, bitmap.getPixel(5, 5))
@@ -85,7 +85,7 @@ class OutputConversionDeviceTest {
             out.outputStream().use { dest -> PdfConvert.photos(ctx, files.size, dest, {}) { i ->
                 readPhoto(ctx, Uri.fromFile(files[i].first), files[i].second, 2400) {}
             } }
-            deliveryFixture("IMAGE.pdf",out.readBytes())
+            deliveryFixture(ctx,"IMAGE.pdf",out.readBytes())
             PdfConvert.rasterPages(ctx, out, setOf(1, 2), 256, true, {}) { n, b ->
                 assertEquals(n == 1, b.width > b.height)
                 val color = b.getPixel(b.width / 2, b.height / 2)

@@ -2,6 +2,7 @@ package cn.yuegou.app
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -46,12 +47,20 @@ internal fun PdfToImages(file: File, name: String, version: String, onDismiss: (
                     val ext = if (png) "png" else "jpg"
                     val mime = if (png) "image/png" else "image/jpeg"
                     val number = page.toString().padStart(actualCount.toString().length, '0')
-                    directory.write("${safeOutputStem(name)}-第${number}页.$ext", mime) { out ->
-                        check()
-                        if (!bitmap.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 94, out)) {
-                            throw IOException("无法编码第 $page 页")
+                    stagedOutput(ctx,check,{ ready ->
+                        directory.write("${safeOutputStem(name)}-第${number}页.$ext", mime) { out ->
+                            ready.inputStream().use { copyOriginal(it,out,check) }
                         }
-                        check()
+                    }) { tmp ->
+                        tmp.outputStream().use { out ->
+                            if (!bitmap.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 94, out)) {
+                                throw IOException("无法编码第 $page 页")
+                            }
+                        }
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(tmp.path,bounds)
+                        require(bounds.outWidth == bitmap.width && bounds.outHeight == bitmap.height &&
+                            bounds.outMimeType == mime) { "第 $page 页图片无法回读" }
                     }
                     completed++
                 }

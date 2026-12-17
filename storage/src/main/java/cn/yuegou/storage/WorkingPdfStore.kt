@@ -41,13 +41,16 @@ class WorkingPdfStore(context: Context) {
         val generatedName = Regex("saved-[0-9]+[.]pdf")
     }
 
-    private data class State(val revision: Long, val pages: Int, val asset: String?, val position: Int, val encrypted: Boolean, val digest: String)
+    private data class State(val revision: Long, val pages: Int, val asset: String?, val position: Int,
+                             val encrypted: Boolean, val digest: String, val length: Long, val modified: Long)
 
     private fun state(db: SQLiteDatabase, id: String): State = db.rawQuery(
-        "SELECT revision,pages,working_asset,position,encrypted,digest FROM books WHERE id=?", arrayOf(id)
+        "SELECT revision,pages,working_asset,position,encrypted,digest,local_length,local_modified FROM books WHERE id=?", arrayOf(id)
     ).use { c ->
         if (!c.moveToFirst()) throw IOException("书架中找不到此文档")
-        State(c.getLong(0), c.getInt(1), c.getString(2), c.getInt(3), c.getInt(4) != 0, c.getString(5) ?: if (c.getLong(0) == 0L) id else "")
+        State(c.getLong(0), c.getInt(1), c.getString(2), c.getInt(3), c.getInt(4) != 0,
+            c.getString(5) ?: if (c.getLong(0) == 0L) id else "",
+            if (c.isNull(6)) -1L else c.getLong(6), if (c.isNull(7)) -1L else c.getLong(7))
     }
 
     private fun directory(id: String): File {
@@ -59,7 +62,18 @@ class WorkingPdfStore(context: Context) {
 
     fun current(book: Book): WorkingPdf = synchronized(LibraryCatalog.lock) {
         if (book.readOnlyOriginal) return@synchronized WorkingPdf(library.file(book.id), 0, book.pages, book.id)
+        resolve(book, state(catalog.readableDatabase, book.id))
+    }
+
+    /** Resolve the path and the validation stamp from the same revision, also at render time. */
+    internal fun checked(book: Book): Pair<WorkingPdf, Boolean> = synchronized(LibraryCatalog.lock) {
         val s = state(catalog.readableDatabase, book.id)
+        val current = resolve(book, s)
+        current to (s.revision == book.revision && s.digest == book.digest && s.encrypted == book.encrypted &&
+            s.pages == book.pages && current.file.length() == s.length && current.file.lastModified() == s.modified)
+    }
+
+    private fun resolve(book: Book, s: State): WorkingPdf {
         val file = if (s.revision == 0L) library.file(book.id) else {
             val dir = directory(book.id)
             val asset = File(dir, s.asset ?: throw IOException("工作副本路径缺失"))
@@ -69,7 +83,7 @@ class WorkingPdfStore(context: Context) {
         }
         if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) throw IOException("本地副本不存在，请重新导入")
         if (s.revision > 0L) pinned.add(file)
-        WorkingPdf(file, s.revision, s.pages, s.digest)
+        return WorkingPdf(file, s.revision, s.pages, s.digest)
     }
 
     /** Only after a validated reopen and under the same lock as publication. If the
@@ -97,29 +111,31 @@ class WorkingPdfStore(context: Context) {
      * from AnnotationStore. IDs are stable across aborted saves and each highlight keeps its quads. */
     fun legacyMarks(book: Book): List<LegacyMark> = synchronized(LibraryCatalog.lock) {
         val db = catalog.readableDatabase
-        db.transaction {
-            if (state(db, book.id).revision != 0L) return@transaction emptyList()
-            val args = arrayOf(book.id)
-            buildList {
-                db.rawQuery("SELECT page,body FROM page_notes WHERE book_id=? ORDER BY page", args).use { c ->
-                    while (c.moveToNext()) {
-                        val page = c.getInt(0)
-                        add(LegacyMark("legacy-note-${book.id}-$page", page, emptyList(), c.getString(1)))
-                    }
+        db.transaction { legacy(db, book, state(db, book.id).revision) }
+    }
+
+    private fun legacy(db: SQLiteDatabase, book: Book, revision: Long): List<LegacyMark> {
+        if (revision != 0L) return emptyList()
+        val args = arrayOf(book.id)
+        return buildList {
+            db.rawQuery("SELECT page,body FROM page_notes WHERE book_id=? ORDER BY page", args).use { c ->
+                while (c.moveToNext()) {
+                    val page = c.getInt(0)
+                    add(LegacyMark("legacy-note-${book.id}-$page", page, emptyList(), c.getString(1)))
                 }
-                db.rawQuery("SELECT page,mark,l,t,r,b FROM highlights WHERE book_id=? ORDER BY page,mark,seq", args).use { c ->
-                    var group: LegacyMark? = null
-                    var rects = mutableListOf<RectF>()
-                    while (c.moveToNext()) {
-                        val page = c.getInt(0)
-                        val id = "legacy-highlight-${c.getString(1)}"
-                        if (group?.id != id || group.page != page) {
-                            rects = mutableListOf()
-                            group = LegacyMark(id, page, rects, null)
-                            add(group)
-                        }
-                        rects.add(RectF(c.getFloat(2), c.getFloat(3), c.getFloat(4), c.getFloat(5)))
+            }
+            db.rawQuery("SELECT page,mark,l,t,r,b FROM highlights WHERE book_id=? ORDER BY page,mark,seq", args).use { c ->
+                var group: LegacyMark? = null
+                var rects = mutableListOf<RectF>()
+                while (c.moveToNext()) {
+                    val page = c.getInt(0)
+                    val id = "legacy-highlight-${c.getString(1)}"
+                    if (group?.id != id || group.page != page) {
+                        rects = mutableListOf()
+                        group = LegacyMark(id, page, rects, null)
+                        add(group)
                     }
+                    rects.add(RectF(c.getFloat(2), c.getFloat(3), c.getFloat(4), c.getFloat(5)))
                 }
             }
         }
@@ -129,11 +145,14 @@ class WorkingPdfStore(context: Context) {
     fun openWorkspace(book: Book): Pair<WorkingPdf, LocalAnnotations> = synchronized(LibraryCatalog.lock) {
         check(!book.readOnlyOriginal) { "已保存的修订不可用，原件只能阅读" }
         val db = catalog.readableDatabase
-        db.transaction { current(book) to local(db, book) }
+        db.transaction {
+            val pdf = current(book)
+            pdf to local(db, book, pdf.revision)
+        }
     }
 
-    private fun local(db: SQLiteDatabase, book: Book) = LocalAnnotations(
-        AnnotationStore(app).allRows(db, book.id) {}, legacyMarks(book))
+    private fun local(db: SQLiteDatabase, book: Book, revision: Long = state(db, book.id).revision) = LocalAnnotations(
+        AnnotationStore(app).allRows(db, book.id) {}, legacy(db, book, revision))
 
     private fun replaceRows(db: SQLiteDatabase, book: Book, pages: Int, before: List<TextAnnotation>,
                             after: List<TextAnnotation>, checkActive: () -> Unit) {

@@ -93,6 +93,42 @@ class PdfBoxContentTest {
         PDDocument.load(file).use { d -> val access=AccessPermission().apply { setCanExtractContent(false);setCanModifyAnnotations(false) };d.protect(StandardProtectionPolicy("owner-secret","",access));d.save(encrypted) }
         PdfBoxContent.open(ctx,encrypted).use { d -> assertEquals(ContentPermissions(false,false),d.permissions);assertTrue(d.page(1).text.isEmpty());assertTrue(d.page(1).links.isNotEmpty()) }
     }
+    @Test fun protectedContentIsLazyAndKeepsOriginalPermissionsAfterParsing() = kotlinx.coroutines.runBlocking {
+        val source = fixture()
+        val missing = File(ctx.cacheDir, "missing-original.pdf")
+        try {
+            for (allow in listOf(false, true)) {
+                val revoked = java.util.concurrent.atomic.AtomicBoolean()
+                val opens = java.util.concurrent.atomic.AtomicInteger()
+                val proxy = ProtectedContent({
+                    if (revoked.get()) throw java.io.IOException("会话已撤销")
+                    allow
+                }, {
+                    opens.incrementAndGet()
+                    android.os.ParcelFileDescriptor.open(source, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+                })
+                PdfContentSession(ctx, missing, protected = proxy).use { session ->
+                    assertEquals(ContentPermissions(allow, false), session.permissions())
+                    assertEquals(0, opens.get())
+                    if (!allow) {
+                        assertTrue(session.protectedMarks().isEmpty())
+                        assertEquals(0, opens.get())
+                    }
+                    assertEquals(listOf("i"), session.labels())
+                    assertEquals("chapter", session.outline().single().title)
+                    assertEquals(allow, session.page(1).text.isNotBlank())
+                    if (!allow) {
+                        try { session.search("中文"); fail("forbidden extraction") }
+                        catch (_: IllegalStateException) {}
+                    } else assertTrue(session.protectedMarks().isEmpty())
+                    assertEquals(1, opens.get())
+                    revoked.set(true)
+                    try { session.page(1); fail("revoked proxy was used") }
+                    catch (_: java.io.IOException) {}
+                }
+            }
+        } finally { source.delete() }
+    }
     @Test fun rejectsUnsafeUrlsAndPreservesCjkWhitespaceOffsets() {
         listOf("file:///tmp/test","javascript:alert(1)","https://safe.example@elsewhere.example/").forEach { assertNull(webTarget(it)) }
         val p=ContentPage(2,"中 \n文",emptyList(),emptyList());assertEquals(4,p.search("中文").single().end);assertTrue(p.search("无").isEmpty())

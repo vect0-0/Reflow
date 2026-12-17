@@ -120,8 +120,12 @@ fun PhotosToPdf(onDismiss: () -> Unit) {
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
         if (tree == null) work.message = "已取消，未生成 PDF"
         else work.start { check -> withContext(Dispatchers.IO) {
-            val tmp = File.createTempFile("photo-book-", ".pdf", ctx.cacheDir)
-            try {
+            val name = safeOutputStem(filename) + ".pdf"
+            val actual = stagedOutput(ctx,check,{ ready ->
+                NewOutputDirectory(ctx.contentResolver, tree).write(name, "application/pdf") { out ->
+                    ready.inputStream().use { copyOriginal(it, out, check) }
+                }
+            }) { tmp ->
                 tmp.outputStream().use { out ->
                     PdfConvert.photos(ctx, items.size, out, check) { i ->
                         try { readPhoto(ctx, Uri.parse(items[i]), turns[i], 2400, check) }
@@ -129,13 +133,9 @@ fun PhotosToPdf(onDismiss: () -> Unit) {
                         catch (e: IOException) { throw IOException("第 ${i + 1} 张图片：${e.localizedMessage ?: "读取失败"}", e) }
                     }
                 }
-                check()
-                val name = safeOutputStem(filename) + ".pdf"
-                val actual = NewOutputDirectory(ctx.contentResolver, tree).write(name, "application/pdf") { out ->
-                    tmp.inputStream().use { copyOriginal(it, out, check) }
-                }
-                "已生成 $actual，共 ${items.size} 页。"
-            } finally { tmp.delete() }
+                verifyPdf(tmp,items.size,check)
+            }
+            "已生成 $actual，共 ${items.size} 页。"
         } }
     }
     AlertDialog(onDismissRequest = { if (!work.busy) onDismiss() }, title = { Text("图片生成 PDF") }, text = {

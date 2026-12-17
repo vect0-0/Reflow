@@ -46,6 +46,11 @@ class StageRegistrationUi {
     }
     @Test fun editExportAndShare() {
         val options = InstrumentationRegistry.getArguments()
+        if (options.getString("stageHandset") == "checkMarkdown")
+            return HandsetTextCheck().prepareMarkdown(options.getString("expectedPosition"))
+        if (options.getString("stageHandset") == "fullText") return HandsetTextCheck().fullText()
+        if (options.getString("stageHandset") == "protected") return HandsetProtectedCheck().run()
+        if (options.getString("stageHandset") == "delivery") return HandsetDeliveryCheck().run()
         if (options.getString("stageHandset") == "paper") return HandsetProbe(inst,options).measure()
         val arg=InstrumentationRegistry.getArguments().getString("stageFixture")
         assumeTrue("Requires dedicated fixture and receiver", arg!=null && arg.matches(Regex("stage-[a-zA-Z0-9_-]+")))

@@ -163,6 +163,72 @@ class LibraryTest {
         pass.fill('\u0000')
     }
 
+    private class UnlockProbe(val onStage: (String) -> Unit) : OpenProbe {
+        val totals = mutableMapOf<String, Long>()
+        override fun start(stage: String): Long {
+            onStage(stage)
+            return System.nanoTime()
+        }
+        override fun end(stage: String, start: Long) { totals[stage] = System.nanoTime() - start }
+        override fun count(name: String) {}
+        override fun total(name: String, value: Long) { totals[name] = value }
+    }
+
+    @Test fun encryptedReopenDoesNotLockShelfOrPublishBeforeValidation() = runBlocking {
+        val password = "read-pass".toCharArray()
+        val book = library.importPdf(Uri.fromFile(locked(pdf("input.pdf", 3), "locked.pdf", true)), password)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            ProtectedPdfSession().use { session ->
+                val probe = UnlockProbe { stage ->
+                    if (stage in setOf("pdf_parse", "pdf_save", "pdf_proxy", "pdf_renderer")) {
+                        assertFalse(Thread.holdsLock(LibraryCatalog.lock))
+                        assertThrows(IOException::class.java) { session.reader(app, book.id) }
+                        val query = worker.submit<Book?> { library.find(book.id) }
+                        assertEquals(book, query.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                }
+                val reopened = Library(app, probe).reopen(book.id, password, session)
+                assertEquals(book, reopened)
+                assertTrue(probe.totals.keys.containsAll(listOf("pdf_parse","pdf_save","pdf_proxy","pdf_renderer",
+                    "pdf_output_evict_count","pdf_scratch_load_count","pdf_output_spill_read_us")))
+                android.graphics.pdf.PdfRenderer(library.openReader(book, library.file(book), protectedSession = session)).use { pdf ->
+                    repeat(3) { index -> pdf.openPage(index).use { assertEquals(index, it.index) } }
+                }
+            }
+        } finally {
+            worker.shutdownNow()
+            password.fill('\u0000')
+        }
+    }
+
+    @Test fun authorizationLossOrSameStampReplacementAbortsEncryptedReopen() = runBlocking {
+        val password = "read-pass".toCharArray()
+        val book = library.importPdf(Uri.fromFile(locked(pdf("input.pdf", 1), "locked.pdf", false)), password)
+        var authorized = true
+        ProtectedPdfSession { authorized }.use { session ->
+            val probe = UnlockProbe { if (it == "pdf_save") authorized = false }
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                Library(app, probe).reopen(book.id, password, session)
+            }
+            assertThrows(IOException::class.java) { session.reader(app, book.id) }
+        }
+        ProtectedPdfSession().use { session ->
+            val probe = UnlockProbe {
+                if (it == "pdf_renderer") {
+                    val old = library.file(book)
+                    val copy = old.copyTo(File(sources, "replacement.pdf"))
+                    check(copy.setLastModified(old.lastModified()))
+                    android.system.Os.rename(copy.path, old.path)
+                }
+            }
+            assertThrows(IOException::class.java) { Library(app, probe).reopen(book.id, password, session) }
+            assertThrows(IOException::class.java) { session.reader(app, book.id) }
+            assertEquals(book, library.find(book.id))
+        }
+        password.fill('\u0000')
+    }
+
     @Test fun staleWholePageNoteRollsBackTextChangesInSameBatch() = runBlocking {
         val book = import(pdf("legacy-note.pdf",1)); val marks=ReadingMarks(app); val store=AnnotationStore(app)
         marks.setNote(book.id,1,"原文"); val edits=AnnotationEditSession()

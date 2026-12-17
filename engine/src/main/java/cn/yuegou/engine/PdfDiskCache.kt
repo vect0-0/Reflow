@@ -3,6 +3,7 @@ package cn.yuegou.engine
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -22,6 +23,7 @@ class PdfDiskCache internal constructor(cacheDir: File, id: String, revision: Lo
     companion object {
         private const val LIMIT = 64L * 1024 * 1024
         private const val ENTRY_LIMIT = 2 * 1024 * 1024
+        private const val SEGMENT_PAGES = 32
         private val hash = Regex("[0-9a-f]{64}")
         private val writer = ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS,
             ArrayBlockingQueue(2), ThreadPoolExecutor.DiscardOldestPolicy())
@@ -65,7 +67,13 @@ class PdfDiskCache internal constructor(cacheDir: File, id: String, revision: Lo
             synchronized(Companion) {
                 written += maxOf(4096, bytes.size + 8)
                 if (written >= LIMIT / 4) {
-                    val files = root.walkTopDown().filter { it.isFile && it.extension != "tmp" }.toList()
+                    val stale = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1)
+                    val files = root.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.filter { file ->
+                        if (!file.isFile || Files.isSymbolicLink(file.toPath())) return@filter false
+                        if (file.extension != "tmp") return@filter true
+                        if (file.name.startsWith("part") && file.lastModified() in 1L..stale) file.delete()
+                        false
+                    }.toList()
                     var used = files.sumOf { maxOf(4096L, it.length()) }
                     if (used > LIMIT * 3 / 4) {
                         for (entry in files.sortedBy { it.lastModified() }) {
@@ -96,9 +104,71 @@ class PdfDiskCache internal constructor(cacheDir: File, id: String, revision: Lo
         write(if (partial) "spread" else "pages", output.array())
     }
 
-    internal fun text(page: Int) = read("text-$page")?.decodeToString()
-    internal fun saveText(page: Int, text: String) {
-        if (text.length <= ENTRY_LIMIT) write("text-$page", text.encodeToByteArray())
+    internal fun segments() = TextSegments()
+    internal fun text(page: Int) = segments().use { it[page] }
+    internal fun saveText(page: Int, text: String) = segments().use { it.put(page,text) }
+
+    /** A search keeps just one bounded block. Partial blocks are valid after cancellation. */
+    internal inner class TextSegments : Closeable {
+        private var segment = -1
+        private var used = SEGMENT_PAGES * Int.SIZE_BYTES
+        private var dirty = false
+        private val entries = arrayOfNulls<ByteArray>(SEGMENT_PAGES)
+
+        private fun select(page: Int): Int {
+            require(page > 0)
+            val index = (page - 1) / SEGMENT_PAGES
+            if (segment != index) {
+                flush()
+                segment = index
+                entries.fill(null)
+                used = SEGMENT_PAGES * Int.SIZE_BYTES
+                val raw = read("search-$index")
+                if (raw != null) try {
+                    val data = ByteBuffer.wrap(raw)
+                    for (i in entries.indices) {
+                        val size = data.int
+                        require(size in -1..data.remaining())
+                        if (size >= 0) entries[i] = ByteArray(size).also { data.get(it) }
+                    }
+                    require(!data.hasRemaining())
+                    used = raw.size
+                } catch (_: RuntimeException) {
+                    entries.fill(null)
+                }
+            }
+            return (page - 1) % SEGMENT_PAGES
+        }
+
+        operator fun get(page: Int): String? {
+            val value = entries[select(page)]
+            ReaderPerf.count(if (value == null) "search_miss" else "search_hit")
+            return value?.decodeToString()
+        }
+
+        fun put(page: Int, text: String) {
+            val slot = select(page)
+            val space = ENTRY_LIMIT - used + (entries[slot]?.size ?: 0)
+            if (text.length > space) return
+            val encoded = text.encodeToByteArray()
+            if (encoded.size > space) return
+            used = ENTRY_LIMIT - space + encoded.size
+            entries[slot] = encoded
+            dirty = true
+        }
+
+        private fun flush() {
+            if (!dirty) return
+            val out = ByteBuffer.allocate(used)
+            entries.forEach {
+                out.putInt(it?.size ?: -1)
+                if (it != null) out.put(it)
+            }
+            write("search-$segment", out.array())
+            dirty = false
+        }
+
+        override fun close() = flush()
     }
 
     private fun previewKey(page: Int, crop: PdfRegion, width: Int, height: Int) =

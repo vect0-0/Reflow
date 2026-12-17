@@ -30,7 +30,10 @@ final class PdfBoxSource extends PDFParser {
         if (file.length() <= BUDGET || !password.isEmpty()) {
             return PDDocument.load(file, password, MemoryUsageSetting.setupMainMemoryOnly(BUDGET));
         }
-        RandomAccessRead input = new RandomAccessBufferedFileInputStream(file);
+        return open(new RandomAccessBufferedFileInputStream(file));
+    }
+
+    static PDDocument open(RandomAccessRead input) throws IOException {
         try {
             Buffers buffers = new Buffers();
             try {

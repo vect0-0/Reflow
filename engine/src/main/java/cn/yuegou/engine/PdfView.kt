@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfRenderer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -19,6 +20,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.OverScroller
@@ -96,6 +98,41 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private val worker = Executors.newSingleThreadExecutor()
     // 仅渲染线程访问 PdfRenderer；主线程一次只派发一个位图任务，不积压已过期的视口请求。
     private var renderer: PdfRenderer? = null
+    private var rendererReady = false
+    private var gestureSerial = 0L
+    /** Read on ACTION_UP; retain this instance to inspect that gesture even after cancellation. */
+    var gestureTrace: PdfGestureTrace? = null
+        private set
+    private val beforeHdFrame: ViewTreeObserver.OnPreDrawListener = ViewTreeObserver.OnPreDrawListener {
+        val trace = gestureTrace
+        if (Build.VERSION.SDK_INT >= 29 && trace != null && isHardwareAccelerated && isShown) {
+            // computeScroll can finish in draw, *after* pre-draw. Bind the callback to this exact frame.
+            val frame = trace.beginFrame()
+            val id = generation
+            viewTreeObserver.registerFrameCommitCallback {
+                if (id == generation && gestureTrace === trace && !detached && isShown) {
+                    trace.commit(viewportVersion, frame, System.nanoTime())
+                    if (trace.sealNs != null) resetGesture()
+                }
+            }
+        }
+        true
+    }
+
+    private val expireGesture: Runnable = object : Runnable {
+        override fun run() {
+            val trace = gestureTrace ?: return
+            if (trace.expire(System.nanoTime())) resetGesture() else ui.postDelayed(this, 1)
+        }
+    }
+
+    private fun resetGesture() {
+        val trace = gestureTrace ?: return
+        trace.cancel(System.nanoTime())
+        if (trace.canCommit && viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(beforeHdFrame)
+        ui.removeCallbacks(expireGesture)
+        gestureTrace = null
+    }
     @Volatile private var generation = 0L
     private var disposed = false
     private var detached = false
@@ -111,7 +148,14 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private var crop = PdfRegion.FULL
     private var ink = emptyMap<Int, List<NativeMark>>()
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND; style = Paint.Style.STROKE }
-    fun setInk(strokes: List<NativeMark>) { ink = strokes.groupBy { it.page }; invalidate() }
+    private var inkInput = emptyList<NativeMark>()
+    private var markInput = emptyList<PdfMark>()
+    fun setInk(strokes: List<NativeMark>) {
+        if (strokes === inkInput) return
+        inkInput = strokes
+        ink = strokes.groupBy { it.page }
+        invalidate()
+    }
     private var marks = emptyMap<Int, List<PdfMark>>()
     private var wholePage = false
     private var fitWidth = true
@@ -192,7 +236,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     ) {
         var detailTargets: Map<Int, DetailTarget>? = null
     }
-    private var viewportVersion = 0L
+    @Volatile private var viewportVersion = 0L
     private var viewport: Viewport? = null
     private var direction = 1
     private var touching = false
@@ -214,6 +258,21 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val region: PdfRegion,
     )
     private var inFlight: RenderTask? = null
+    private var pendingMeasurement: (() -> Unit)? = null
+    private var wakeScheduled = false
+    private val wakePrefetch = Runnable {
+        wakeScheduled = false
+        if (!disposed && !detached) viewportChanged()
+    }
+    private var trimRegistration: java.io.Closeable? = null
+
+    private fun trim() {
+        val visible = currentViewport()?.pages?.mapTo(hashSetOf()) { it.index }.orEmpty()
+        for (page in previews.snapshot().keys) if (page !in visible) previews.remove(page)
+        for (page in detail.snapshot().keys) if (page !in visible) detail.remove(page)
+        if (staging?.first !in visible) staging = null
+        viewportChanged()
+    }
 
     init {
         setWillNotDraw(false)
@@ -230,6 +289,9 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
              pages: Int, onPage: (Int) -> Unit) {
         check(!disposed)
         val id = ++generation
+        rendererReady = false
+        pendingMeasurement = null
+        resetGesture()
         diskCache = cache
         pendingAnchor = null; setSelection(null,null)
         stopFling()
@@ -247,22 +309,42 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         zoom = 1.0; x = 0.0; y = 0.0; direction = 1
         viewportChanged()
         val region = crop
-        // Decode a recent ordinary page concurrently with renderer startup, never before version validation.
+        // Decode speculatively. Publication waits for the final version check in fdOpener.
         val warm = if (page in 1..pages && cache != null) java.util.concurrent.CompletableFuture.supplyAsync {
-            val ratios = cache.ratios(pages) ?: cache.ratios(pages, partial = true) ?: return@supplyAsync null
-            if (ratios[page - 1] == 0.0) return@supplyAsync ratios to null
+            val ratios = ReaderPerf.stage("index") { cache.ratios(pages) ?: cache.ratios(pages, partial = true) }
+            ReaderPerf.count(if (ratios == null) "index_miss" else "index_hit")
+            if (ratios == null || ratios[page-1] == 0.0) {
+                ReaderPerf.count("preview_miss")
+                return@supplyAsync ratios?.let { it to null }
+            }
             val size = previewSize(ratios[page - 1] * region.height / region.width)
-            ratios to cache.preview(page - 1, region, size.width, size.height)
+            val bitmap = ReaderPerf.stage("preview") { cache.preview(page - 1, region, size.width, size.height) }
+            ReaderPerf.count(if (bitmap == null) "preview_miss" else "preview_hit")
+            ratios to bitmap
         } else null
         worker.execute {
             closeRenderer()
             if (id != generation) return@execute
             try {
-                val fd = fdOpener?.invoke() ?: ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val doc = try { PdfRenderer(fd) } catch (e: Throwable) { fd.close(); throw e }
+                val fd = ReaderPerf.stage("descriptor") {
+                    fdOpener?.invoke() ?: ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+                warm?.thenAccept { hit ->
+                    val bitmap = hit?.second ?: return@thenAccept
+                    // Snapshot partial indices before the worker fills in unknown pages.
+                    val snapshot = hit.first
+                    val provisional = DoubleArray(snapshot.size) { snapshot[it].takeIf { r -> r > 0 } ?: snapshot[page-1] }
+                    ui.post {
+                        if (generation != id || rendererReady || region != crop || requested != page) return@post
+                        previews.put(page - 1, bitmap)
+                        installLayout(provisional)
+                    }
+                }
+                val doc = try { ReaderPerf.stage("parse") { PdfRenderer(fd) } } catch (e: Throwable) { fd.close(); throw e }
                 renderer = doc
+                if (warm != null) check(pages == doc.pageCount)
                 val cached = warm?.get()?.takeIf { it.first.size == doc.pageCount }
-                val ratios = cached?.first ?: DoubleArray(doc.pageCount)
+                val ratios = cached?.first?.copyOf() ?: DoubleArray(doc.pageCount)
                 require(ratios.isNotEmpty())
                 val errors = mutableSetOf<Int>()
                 // Publish the opening spread first; exact dimensions of distant pages can
@@ -270,34 +352,51 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 val target = (page - 1).coerceIn(ratios.indices)
                 val initial = maxOf(0, target - 2)..minOf(ratios.lastIndex, target + 2)
                 var measured = false
-                for (i in initial) {
-                    if (generation != id) return@execute
-                    if (ratios[i] > 0) continue
-                    ratios[i] = measurePage(doc, i, errors)
-                    measured = true
+                if (warm == null) ReaderPerf.count("index_bypass")
+                ReaderPerf.stage("index") {
+                    for (i in initial) {
+                        if (generation != id) return@execute
+                        if (ratios[i] > 0) continue
+                        ratios[i] = measurePage(doc, i, errors)
+                        measured = true
+                    }
                 }
                 // An early exit must not discard exact dimensions for the opening spread.
                 // Zero slots remain unknown and are never used to position the viewport.
                 val unfinished = ratios.any { it == 0.0 }
-                if (measured && errors.isEmpty()) cache?.saveRatios(ratios, partial = unfinished)
                 val provisional = DoubleArray(ratios.size) { i -> ratios[i].takeIf { it > 0 } ?: ratios[target] }
                 ui.post { if (id == generation) {
+                    rendererReady = true
                     if (region == crop) cached?.second?.let { previews.put(target, it) }
-                    originalRatios = provisional; pdfLayout = croppedLayout(provisional); pageCount = ratios.size; failed = errors.toMutableSet()
-                    if (requested !in 1..pageCount) { invalidPage(); requested = 1 }
-                    openingPage = requested - 1
-                    val saved = pendingAnchor
-                    pendingAnchor = null
-                    if (saved != null && saved.page in 1..pageCount) restoreViewport(saved) else jump(requested)
-                    if (unfinished) measureRemaining(id, ratios, errors, 0, cache)
+                    failed = errors.toMutableSet()
+                    if (pdfLayout == null || measured) installLayout(provisional) else viewportChanged()
+                    if (unfinished) pendingMeasurement = { measureRemaining(id, ratios, errors, 0, cache) }
                 } }
+                if (measured && errors.isEmpty()) cache?.saveRatios(ratios, partial = unfinished)
             } catch (e: Exception) {
                 closeRenderer()
                 ui.post { if (generation == id) {
+                    ++generation
+                    rendererReady = false
+                    clearRasterState()
+                    pdfLayout = null; originalRatios = null; pageCount = 0
+                    viewportChanged()
+                    ReaderPerf.count("open_failed")
                     loading.show(if (e is SecurityException) "此 PDF 需要密码，当前版本暂不支持打开" else "无法打开此 PDF")
                 } }
             }
         }
+    }
+
+    private fun installLayout(ratios: DoubleArray) {
+        val saved = pendingAnchor ?: captureViewport()
+        originalRatios = ratios
+        pdfLayout = croppedLayout(ratios)
+        pageCount = ratios.size
+        if (requested !in 1..pageCount) { invalidPage(); requested = 1 }
+        openingPage = requested - 1
+        pendingAnchor = null
+        if (saved != null && saved.page in 1..pageCount) restoreViewport(saved) else jump(requested)
     }
 
     private fun measurePage(doc: PdfRenderer, index: Int, errors: MutableSet<Int>): Double = try {
@@ -309,18 +408,53 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
 
     private fun measureRemaining(id: Long, ratios: DoubleArray, errors: MutableSet<Int>, offset: Int,
                                  cache: PdfDiskCache?) {
+        val planned = viewportVersion
+        val front = visiblePageNumbers().first - 1
         worker.execute {
             val doc = renderer ?: return@execute
+            // A jump during memory pressure can land on an as-yet provisional page.
+            if (front in ratios.indices && ratios[front] == 0.0 && generation == id &&
+                planned == viewportVersion && ReaderMemory.prefetchAllowed) {
+                val ratio = measurePage(doc,front,errors)
+                ratios[front] = ratio
+                val failedPage = front in errors
+                ui.post {
+                    if (generation != id) return@post
+                    val previous = originalRatios ?: return@post
+                    val anchor = captureViewport()
+                    if (failedPage) failed.add(front)
+                    if (previous[front] != ratio) {
+                        previous[front] = ratio
+                        detail.remove(front)
+                        if (staging?.first == front) staging = null
+                        pdfLayout = croppedLayout(previous)
+                        if (anchor != null) restoreViewport(anchor,refitPage = anchor.page == front + 1)
+                    }
+                    pendingMeasurement = { measureRemaining(id, ratios, errors, offset, cache) }
+                    viewportChanged()
+                }
+                return@execute
+            }
             val end = minOf(offset + 16, ratios.size)
             for (i in offset until end) {
                 if (generation != id) return@execute
+                if (planned != viewportVersion || !ReaderMemory.prefetchAllowed) {
+                    ui.post {
+                        if (generation == id) {
+                            pendingMeasurement = { measureRemaining(id, ratios, errors, i, cache) }
+                            postInvalidateOnAnimation()
+                        }
+                    }
+                    return@execute
+                }
                 if (ratios[i] == 0.0) ratios[i] = measurePage(doc, i, errors)
             }
             if (end == ratios.size && generation == id && errors.isEmpty()) cache?.saveRatios(ratios)
             ui.post {
                 if (generation != id) return@post
                 if (end < ratios.size) {
-                    measureRemaining(id, ratios, errors, end, cache)
+                    pendingMeasurement = { measureRemaining(id, ratios, errors, end, cache) }
+                    currentViewport()?.let(::pump)
                 } else if (originalRatios?.contentEquals(ratios) != true || errors.isNotEmpty()) {
                     val anchor = captureViewport()
                     val previousRatios = originalRatios
@@ -481,7 +615,12 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         return bounds.takeUnless { it.isEmpty }
     }
 
-    fun setMarks(value: List<PdfMark>) { marks = value.groupBy { it.page }; invalidate() }
+    fun setMarks(value: List<PdfMark>) {
+        if (value === markInput) return
+        markInput = value
+        marks = value.groupBy { it.page }
+        invalidate()
+    }
     fun fitPage() { wholePage = true; fitWidth = false; jump(lastReported.takeIf { it > 0 } ?: requested) }
 
     fun fit() {
@@ -515,6 +654,13 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private fun viewportChanged() {
         viewportVersion++
         viewport = null
+        gestureTrace?.let { trace ->
+            if (!moving) {
+                val first = visiblePageNumbers().firstOrNull()
+                if (first != null) trace.settle(viewportVersion, first, System.nanoTime())
+                if (first == null || trace.sealNs != null) resetGesture()
+            }
+        }
         postInvalidateOnAnimation()
     }
 
@@ -589,6 +735,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     })
     private fun flingBound(delta: Double) = delta.coerceIn(-1e9, 1e9).roundToInt()
     private fun stopFling() {
+        // Explicit navigation/restoration is never the end of the measured fling.
+        resetGesture()
         scroller.forceFinished(true)
         flinging = false
     }
@@ -669,6 +817,16 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     }
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (disposed) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL -> resetGesture()
+            MotionEvent.ACTION_UP -> if (ReaderPerf.active) {
+                resetGesture()
+                val canCommit = Build.VERSION.SDK_INT >= 29 && isHardwareAccelerated
+                gestureTrace = PdfGestureTrace(++gestureSerial, System.nanoTime(), canCommit)
+                if (canCommit) viewTreeObserver.addOnPreDrawListener(beforeHdFrame)
+                ui.postDelayed(expireGesture, PdfGestureTrace.TIMEOUT_MS)
+            }
+        }
         fixedGlyph?.let { fixed ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1) {
@@ -739,8 +897,8 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val after = (pages.lastOrNull()?.index ?: first) + 1
         val ahead = if (direction >= 0) after else before
         val behind = if (direction >= 0) before else after
-        include(adjacent, ahead)
-        if (!constrained) {
+        if (ReaderMemory.prefetchAllowed) include(adjacent, ahead)
+        if (!constrained && ReaderMemory.prefetchAllowed) {
             if (moving) include(adjacent, ahead + direction)
             include(adjacent, behind)
         }
@@ -750,6 +908,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(displayStyle.desk)
         val v = currentViewport() ?: return
+        ReaderPerf.mark("layout")
         val w = paperWidth
         for (p in v.pages) {
             val bottom = p.top + p.height
@@ -763,12 +922,12 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             previews.get(p.index)?.let { bmp ->
                 dest.set((-x).toFloat(), p.top.toFloat(), (w - x).toFloat(), bottom.toFloat())
                 canvas.drawBitmap(bmp, null, dest, bitmapPaint)
-                if (p.index == openingPage) onFirstPaint?.let { ready ->
+                if (rendererReady && p.index == openingPage) onFirstPaint?.let { ready ->
                     val id = generation
                     onFirstPaint = null
                     post { if (generation == id && !disposed) ready() }
                 }
-                finishOpening(p.index)
+                if (rendererReady) finishOpening(p.index) else loading.show("")
             }
             fun drawGroup(group: DetailGroup) {
                 val scale = w / group.level
@@ -837,7 +996,32 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             canvas.drawLine(h.tip.x,h.tip.y,h.cx,h.cy,handlePaint)
             canvas.drawCircle(h.cx,h.cy,8*density,handlePaint)
         }
+        gestureTrace?.let { trace ->
+            if (!moving && isShown && trace.viewport == v.version && (!trace.canCommit || canvas.isHardwareAccelerated)) {
+                trace.draw(v.version, missingDetail(v), System.nanoTime())
+                if (trace.sealNs != null) resetGesture()
+            }
+        }
         pump(v)
+    }
+
+    private fun missingDetail(v: Viewport): Int? {
+        if (!rendererReady || v.pages.isEmpty()) return null
+        val targets = detailTargets(v)
+        var missing = 0
+        for (p in v.pages) {
+            val range = targets[p.index]?.range ?: return null
+            val group = detail.get(p.index)?.takeIf { it.level == range.level }
+            val pending = staging?.takeIf { it.first == p.index }?.second
+            if (pending != null && pending.level != range.level) return null
+            for (row in range.rows) for (col in range.cols) {
+                val cell = Cell(col, row)
+                val published = group != null && cell in group.range && cell in group.cells
+                val staged = pending != null && cell in pending.range && cell in pending.cells
+                if (!published && !staged) missing++
+            }
+        }
+        return missing
     }
 
     private fun finishOpening(page: Int) {
@@ -887,7 +1071,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     }
 
     private fun pump(v: Viewport) {
-        if (disposed || detached || inFlight != null) return
+        if (disposed || detached || !rendererReady || inFlight != null) return
         fun enqueuePreview(candidates: Map<Int, RasterSize>, prefetch: Boolean = false): Boolean {
             // 先接触所有可见缓存项，预取插入时优先淘汰离屏项。
             var next: Map.Entry<Int, RasterSize>? = null
@@ -898,7 +1082,6 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             return false
         }
         if (enqueuePreview(v.visiblePreviews)) return
-        if (moving && enqueuePreview(v.adjacent, prefetch = true)) return
         run {
             val targets = detailTargets(v)
             for ((page, target) in targets) {
@@ -935,7 +1118,17 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             }
             staging = null
         }
-        enqueuePreview(v.adjacent, prefetch = true)
+        if (!ReaderMemory.prefetchAllowed) {
+            if (!wakeScheduled) {
+                wakeScheduled = true
+                ui.postDelayed(wakePrefetch, 1000)
+            }
+            return
+        }
+        if (enqueuePreview(v.adjacent, prefetch = true) || moving) return
+        val measure = pendingMeasurement ?: return
+        pendingMeasurement = null
+        measure()
     }
 
     private fun covers(group: DetailGroup, range: TileRange): Boolean {
@@ -946,8 +1139,21 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     private fun render(task: RenderTask) {
         inFlight = task
         val cache = diskCache
+        val queued = if (ReaderPerf.active) System.nanoTime() else 0L
         worker.execute {
             if (task.document != generation) return@execute
+            if (queued != 0L) ReaderPerf.add("render_queue", System.nanoTime() - queued)
+            if ((task.prefetch || task.cell != null) && task.viewport != viewportVersion ||
+                task.prefetch && !ReaderMemory.prefetchAllowed) {
+                ReaderPerf.count("stale_render")
+                ui.post {
+                    if (inFlight === task) {
+                        inFlight = null
+                        currentViewport()?.let(::pump)
+                    }
+                }
+                return@execute
+            }
             if (task.cell == null && cache != null) {
                 val cached = cache.preview(task.page, task.region, task.size.width, task.size.height)
                 if (cached != null) {
@@ -973,7 +1179,9 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                             }
                             preTranslate(-task.region.left * p.width, -task.region.top * p.height)
                         }
-                        p.render(b, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        ReaderPerf.stage(if (cell == null) "render_base" else "render_tile") {
+                            p.render(b, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }
                     }
                 }
             } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
@@ -1040,11 +1248,16 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         detached = false
+        if (!disposed && trimRegistration == null) trimRegistration = ReaderMemory.register(::trim)
         viewportChanged()
     }
 
     override fun onDetachedFromWindow() {
         detached = true
+        ui.removeCallbacks(wakePrefetch)
+        wakeScheduled = false
+        resetGesture()
+        trimRegistration?.close(); trimRegistration = null
         stopFling()
         touching = false; fixedGlyph = null
         staging = null
@@ -1054,6 +1267,11 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
     fun dispose() {
         if (disposed) return
         disposed = true; ++generation
+        ui.removeCallbacks(wakePrefetch)
+        resetGesture()
+        trimRegistration?.close(); trimRegistration = null
+        pendingMeasurement = null
+        markInput = emptyList(); inkInput = emptyList(); ink = emptyMap()
         stopFling()
         openingPage = null
         pdfLayout = null; originalRatios = null; marks = emptyMap(); onPageTap = null; report = null; pageCount = 0

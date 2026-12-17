@@ -37,7 +37,22 @@ data class Book(val id: String, val name: String, val page: Int, val pages: Int,
     val lastOpened: Long get() = opened
 }
 
-class Library(context: Context) {
+internal const val ITEM_BY_ID = "(i.book_id=?1 OR (i.item_id=?1 AND i.book_id IS NULL))"
+
+interface OpenProbe {
+    fun start(stage: String): Long
+    fun end(stage: String, start: Long)
+    fun count(name: String)
+    /** Aggregate counters or durations (nanoseconds), never document data. */
+    fun total(name: String, value: Long) {}
+}
+
+class Library(context: Context, private val probe: OpenProbe? = null) {
+    private inline fun <T> measured(name: String, block: () -> T): T {
+        val sink = probe ?: return block()
+        val start = sink.start(name)
+        try { return block() } finally { sink.end(name, start) }
+    }
     private val app = context.applicationContext
     private val resolver = app.contentResolver
     private val directory = File(app.filesDir, "library")
@@ -79,6 +94,8 @@ class Library(context: Context) {
         snapshotsChecked = true
     }
 
+    fun find(id: String): Book? = synchronized(catalogLock) { books(id).singleOrNull() }
+
     private fun books(id: String?): List<Book> {
         val sources = mutableMapOf<String, MutableList<BookSource>>()
         val sql = db.readableDatabase
@@ -88,10 +105,10 @@ class Library(context: Context) {
         }
         val topics = mutableMapOf<String, MutableSet<String>>()
         sql.rawQuery("""SELECT i.item_id,t.topic_id FROM items i JOIN item_topics t ON i.item_id=t.item_id""" +
-            if (id == null) "" else " WHERE COALESCE(i.book_id,i.item_id)=?", args).use { c ->
+            if (id == null) "" else " WHERE $ITEM_BY_ID", args).use { c ->
             while (c.moveToNext()) topics.getOrPut(c.getString(0)) { mutableSetOf() }.add(c.getString(1))
         }
-        val filter = if (id == null) "" else "WHERE COALESCE(i.book_id,i.item_id)=?"
+        val filter = if (id == null) "" else "WHERE $ITEM_BY_ID"
         return sql.rawQuery("""SELECT COALESCE(i.book_id,i.item_id),i.title,b.pages,b.encrypted,b.opened,
             b.opened_at,b.position,b.revision,i.item_id,i.url,i.added,b.format,b.encoding,b.text_offset,b.digest,s.missing
             FROM items i LEFT JOIN books b ON b.id=i.book_id LEFT JOIN snapshots s ON s.book_id=b.id $filter
@@ -216,6 +233,16 @@ class Library(context: Context) {
             candidate.prepare(staged)
             TextIndex.open(candidate.body, "UTF-8", app.cacheDir, candidate.digest, true).use { index ->
                 if ((1..index.size).none { index[it].text.isNotBlank() }) throw IOException("未找到可读正文")
+                repeat(4) {
+                checkInterrupted()
+                val plan = if (link.format == BookFormat.WEB && (link.digest != candidate.digest || link.pages != index.size)) {
+                    val anchors = synchronized(catalogLock) {
+                        val old = find(link.id)
+                        check(old != null && old.revision == link.revision && old.digest == link.digest) { "资料已更新，请重试" }
+                        db.readableDatabase.anchors(old)
+                    }
+                    textIndex(link).use { before -> anchors.plan(before, index) }
+                } else null
                 synchronized(catalogLock) {
                     val sql = db.writableDatabase
                     reclaimSnapshots()
@@ -223,6 +250,7 @@ class Library(context: Context) {
                     check(current != null && current.itemId == link.itemId && current.url == link.url &&
                         current.revision == link.revision && current.format == link.format) { "链接已移除或更新，请重试" }
                     val result = sql.transaction {
+                        if (plan != null && plan.source != sql.anchors(current)) return@transaction null
                         val id = candidate.id
                         if (link.format == BookFormat.LINK) {
                             save(id, current.name, index.size, false, BookFormat.WEB, index.encoding)
@@ -235,7 +263,7 @@ class Library(context: Context) {
                                 sql.execSQL("UPDATE personal_notes SET revision=?,version=version+1 WHERE book_id=?",
                                     arrayOf(next, id))
                                 current.page to current.offset
-                            } else textIndex(current).use { before -> sql.remapText(current, before, index, next) }
+                            } else sql.remapText(current, requireNotNull(plan), next)
                             sql.execSQL("""UPDATE books SET revision=?,pages=?,position=?,text_offset=? WHERE id=?""",
                                 arrayOf(next, index.size, page, offset, id))
                         }
@@ -248,9 +276,12 @@ class Library(context: Context) {
                         checkInterrupted()
                         published
                     }
+                    if (result == null) return@repeat
                     committed = true
                     return result
                 }
+                }
+                throw IOException("阅读位置或标记仍在变化，已保留旧快照，请重试")
             }
         } finally {
             if (!committed) candidate.discard()
@@ -262,11 +293,13 @@ class Library(context: Context) {
 
     suspend fun collect(uri: Uri, password: CharArray? = null, linkItemId: String? = null,
                         merge: Boolean = false, encoding: String? = null, topicIds: Set<String> = emptySet(),
-                        title: String? = null, pdfOnly: Boolean = false, expectedMergeId: String? = null): Book {
+                        title: String? = null, pdfOnly: Boolean = false, expectedMergeId: String? = null,
+                        protectedSession: ProtectedPdfSession? = null): Book {
         val task = currentCoroutineContext()
         task.ensureActive()
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException("无法创建本地书架目录")
         val tmp = localWrite { File.createTempFile("import-", ".part", directory) }
+        val candidate = protectedSession?.staging()
         var previous: TextIndex? = null
         var prepared: TextIndex? = null
         try {
@@ -314,9 +347,12 @@ class Library(context: Context) {
                 if (existing == null) 0 else requireNotNull(previous ?: prepared).reliableThrough(existing.pages)
             }
             val decoded = prepared
-            val (count, encrypted) = if (decoded == null) validate(tmp, password) else decoded.size to false
+            val (count, encrypted) = if (decoded == null) runInterruptible(Dispatchers.IO) {
+                validate(tmp, password, candidate, hash)
+            } else decoded.size to false
             synchronized(catalogLock) {
                 task.ensureActive()
+                if (encrypted) protectedSession?.checkActive()
                 val old = books(hash).firstOrNull()
                 if (decoded != null && (old?.revision != existing?.revision || old?.encoding != existing?.encoding))
                     throw IOException("资料版本已更改，请重新选择")
@@ -373,13 +409,16 @@ class Library(context: Context) {
                     if (created && old == null) target.delete()
                     throw e
                 }
-                return books(hash).single()
+                val result = books(hash).single()
+                if (encrypted && candidate != null) protectedSession.accept(candidate)
+                return result
             }
         } catch (e: Exception) {
             // 来源读取被取消时也可能抛出 IOException；优先保留取消语义。
             task.ensureActive()
             throw e
         } finally {
+            candidate?.close()
             previous?.close()
             prepared?.close()
             tmp.delete()
@@ -395,6 +434,13 @@ class Library(context: Context) {
     fun textIndex(book: Book): TextIndex {
         require(book.format in setOf(BookFormat.TXT, BookFormat.MARKDOWN, BookFormat.WEB))
         return TextIndex.open(file(book), book.encoding, app.cacheDir, book.digest, book.format != BookFormat.TXT)
+    }
+
+    /** Reading may use verified windows during a rebuild. Imports and conversions require the full index. */
+    fun readingTextIndex(book: Book, first: Int): TextIndex {
+        require(book.format in setOf(BookFormat.TXT, BookFormat.MARKDOWN, BookFormat.WEB))
+        return TextIndex.open(file(book),book.encoding,app.cacheDir,book.digest,book.format != BookFormat.TXT,
+            book.pages,first)
     }
 
     private fun android.database.sqlite.SQLiteDatabase.syncTextIndex(old: Book, current: TextIndex, reliable: Int,
@@ -462,13 +508,15 @@ class Library(context: Context) {
                 file.lastModified() == c.getLong(1) && file.isFile
         }
 
-    fun reopen(id: String, password: CharArray? = null): Book {
-        val book = validated(id,password)
+    fun reopen(id: String, password: CharArray? = null, protectedSession: ProtectedPdfSession? = null): Book {
+        val book = validated(id,password,protectedSession)
         if (book.format == BookFormat.PDF) return book
-        if (TextIndex.matchesCount(file(book), book.encoding, app.cacheDir, book.digest,
-                book.format != BookFormat.TXT, book.pages)) return book
-        // Rebuilding after cache eviction can be expensive. Do not hold the catalog lock during it.
-        textIndex(book).use { rebuilt ->
+        // An absent cache is not evidence of a changed count. Let the reader prioritize its target.
+        if (measured("header") { TextIndex.matchesCount(file(book), book.encoding, app.cacheDir, book.digest,
+                book.format != BookFormat.TXT, book.pages,allowMissing = true) }) return book
+        // A conflicting header may require anchor repair; only do so against a complete verified index.
+        measured("index") { textIndex(book) }.use { rebuilt ->
+            probe?.count(if (rebuilt.cacheHit) "repair_hit" else "index_miss")
             if (rebuilt.size == book.pages) return book
             val reliable = rebuilt.reliableThrough(book.pages)
             return synchronized(catalogLock) {
@@ -481,9 +529,73 @@ class Library(context: Context) {
         }
     }
 
-    private fun validated(id: String, password: CharArray?): Book = synchronized(catalogLock) {
-        val book = books(id).firstOrNull() ?: throw IOException("书架中找不到此文档")
-        if (book.format == BookFormat.LINK) throw IOException("尚未关联本地资料")
+    private fun validated(id: String, password: CharArray?, session: ProtectedPdfSession?): Book {
+        val candidate = session?.staging() ?: ProtectedPdfSession()
+        candidate.use {
+            val request = synchronized(catalogLock) {
+                val book = measured("db") { books(id).firstOrNull() } ?: throw IOException("书架中找不到此文档")
+                if (book.format == BookFormat.LINK) throw IOException("尚未关联本地资料")
+                if (!book.encrypted || book.format != BookFormat.PDF)
+                    return measured("validate") { validateLocal(book, password) }
+                candidate.checkActive()
+                val (working, cached) = WorkingPdfStore(app).checked(book)
+                probe?.count(if (cached) "file_hit" else "file_miss")
+                UnlockRequest(book, working, cached, identity(working.file), UnlockInput(working.file, candidate))
+            }
+            return request.input.use {
+                measured("validate") { unlock(request, password, candidate, session) }
+            }
+        }
+    }
+
+    private data class UnlockRequest(val book: Book, val working: WorkingPdf, val cached: Boolean,
+                                     val identity: FileIdentity, val input: UnlockInput)
+    private data class FileIdentity(val device: Long, val inode: Long, val size: Long,
+                                    val modified: Long, val changed: Long)
+
+    private fun identity(file: File): FileIdentity = try {
+        val stat = android.system.Os.stat(file.path)
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+            FileIdentity(stat.st_dev, stat.st_ino, stat.st_size,
+                stat.st_mtime * 1_000_000_000L + stat.st_mtim.tv_nsec,
+                stat.st_ctime * 1_000_000_000L + stat.st_ctim.tv_nsec)
+        } else FileIdentity(stat.st_dev, stat.st_ino, stat.st_size, file.lastModified(), stat.st_ctime)
+    } catch (e: ErrnoException) { throw IOException("本地副本不可用，请重新打开", e) }
+
+    private fun unlock(request: UnlockRequest, password: CharArray?, candidate: ProtectedPdfSession,
+                       session: ProtectedPdfSession?): Book {
+        val (book, working, cached, stamp, input) = request
+        val start = probe?.start("unlock")
+        var success = false
+        val metrics = if (start != null && start != 0L) UnlockMetrics(probe) else null
+        try {
+            val (count, encrypted) = validate(working.file, password, candidate, book.id, input, metrics)
+            if (count != book.pages || !encrypted || (!cached && working.file.sha256(candidate::checkActive) != book.digest))
+                throw IOException("本地副本与记录不一致")
+            return synchronized(catalogLock) {
+                val latest = books(book.id).singleOrNull() ?: throw IOException("书架中找不到此文档")
+                val current = WorkingPdfStore(app).current(latest)
+                if (latest.itemId != book.itemId || latest.format != book.format || !latest.encrypted ||
+                    latest.digest != book.digest || current != working || identity(current.file) != stamp)
+                    throw IOException("资料版本或文件已变更，请重新打开")
+                session?.checkActive()
+                checkInterrupted()
+                if (!cached) db.writableDatabase.recordValidation(book.id, book.digest, working.file)
+                session?.accept(candidate)
+                success = true
+                latest
+            }
+        } finally {
+            if (metrics != null) {
+                (if (success && session != null) session else candidate).stopMetrics()
+                metrics.report()
+            }
+            if (start != null) probe.end(if (success) "unlock" else "auth_prompt", start)
+        }
+    }
+
+    private fun validateLocal(book: Book, password: CharArray?): Book {
+        val id = book.id
         if (book.format != BookFormat.PDF) {
             val local = file(book)
             if (!local.isFile) throw IOException("本地副本不存在，请重新导入")
@@ -491,13 +603,13 @@ class Library(context: Context) {
                 if (local.sha256() != book.digest) throw IOException("本地副本与记录不一致，请检查")
                 db.writableDatabase.recordValidation(id, book.digest, local)
             }
-            return@synchronized book
+            return book
         }
-        try {
+        return try {
             val store = WorkingPdfStore(app)
-            val working = store.current(book)
-            val cached = unchanged(book, working.file)
-            if (!cached || book.encrypted) {
+            val (working, cached) = store.checked(book)
+            probe?.count(if (cached) "file_hit" else "file_miss")
+            if (!cached) {
                 val (count, encrypted) = validate(working.file, password)
                 if (count != book.pages || encrypted != book.encrypted) throw IOException("本地副本与记录不一致")
             }
@@ -617,28 +729,36 @@ class Library(context: Context) {
     fun openReader(file: File, password: CharArray? = null): ParcelFileDescriptor =
         PasswordReader.open(app, file, password).first
 
-    fun openReader(book: Book, file: File, password: CharArray? = null): ParcelFileDescriptor {
+    fun openReader(book: Book, file: File, password: CharArray? = null,
+                   protectedSession: ProtectedPdfSession? = null): ParcelFileDescriptor {
         require(book.format == BookFormat.PDF && !book.readOnlyOriginal)
         val valid = synchronized(catalogLock) {
-            unchanged(book, file) && WorkingPdfStore(app).current(book).file == file
+            val (current, unchanged) = WorkingPdfStore(app).checked(book)
+            unchanged && current.file == file
         }
         if (!valid) throw IOException("资料版本或文件已变更，请重新打开")
-        return if (book.encrypted) openReader(file, password)
+        return if (book.encrypted) protectedSession?.reader(app, book.id) ?: openReader(file, password)
         else ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
-    private fun validate(pdf: File, password: CharArray?): Pair<Int, Boolean> {
+    private fun validate(pdf: File, password: CharArray?, session: ProtectedPdfSession? = null,
+                         digest: String = "", pinned: UnlockInput? = null, metrics: UnlockMetrics? = null): Pair<Int, Boolean> {
         try {
-            val (descriptor, encrypted) = PasswordReader.open(app, pdf, password)
-            val count = descriptor.use {
-                if (android.os.Build.VERSION.SDK_INT <= 27) OreoPdfProbe.pages(app, it)
-                else PdfRenderer(it).use { renderer -> renderer.pageCount }
+            val (descriptor, encrypted) = PasswordReader.open(app, pdf, password, session, digest, pinned, metrics)
+            val count = descriptor.use { fd ->
+                measured("pdf_renderer") {
+                    if (android.os.Build.VERSION.SDK_INT <= 27) OreoPdfProbe.pages(app, fd)
+                    else PdfRenderer(fd).use { renderer -> renderer.pageCount }
+                }
             }
             if (count <= 0) throw IOException("文档没有可读取的页面")
             return count to encrypted
         } catch (e: PdfPasswordException) { throw e
         } catch (e: PdfPolicyException) { throw e
+        } catch (e: CancellationException) { throw e
+        } catch (e: java.io.InterruptedIOException) { throw e
         } catch (e: Exception) {
+            session?.checkActive()
             val header = ByteArray(1024)
             val n = pdf.inputStream().use { it.read(header) }.coerceAtLeast(0)
             val hasHeader = String(header, 0, n, Charsets.ISO_8859_1).contains("%PDF-")

@@ -91,21 +91,33 @@ internal class SnapshotCandidate(app: Context, link: Book, staged: File) {
 }
 
 private fun SQLiteDatabase.savedBookmarks(id: String) =
-    rawQuery("SELECT page FROM bookmarks WHERE book_id=?", arrayOf(id)).use { c ->
+    rawQuery("SELECT page FROM bookmarks WHERE book_id=? ORDER BY page", arrayOf(id)).use { c ->
         buildList { while (c.moveToNext()) add(c.getInt(0)) }
     }
 
+internal data class SnapshotAnchors(val page: Int, val offset: Int, val notes: List<NoteAnchor>, val bookmarks: List<Int>)
+internal data class NoteAnchor(val id: String, val version: Long, val page: Int?, val endPage: Int?)
+internal fun SQLiteDatabase.anchors(book: Book) = SnapshotAnchors(book.page, book.offset,
+    rawQuery("""SELECT id,version,page,end_page FROM personal_notes
+        WHERE book_id=? AND revision=? ORDER BY id""", arrayOf(book.id, book.revision.toString())).use { c ->
+        buildList {
+            while (c.moveToNext()) add(NoteAnchor(c.getString(0), c.getLong(1),
+                if (c.isNull(2)) null else c.getInt(2), if (c.isNull(3)) null else c.getInt(3)))
+        }
+    }, savedBookmarks(book.id))
+
+internal data class AnchorPlan(val source: SnapshotAnchors, val matched: Map<Int, Int>, val destinations: Map<String, Int?>)
+
 /** 仅接受新旧版本均唯一的原文块。跨段笔记必须完整连续，重复内容不能兜底到第一处。 */
-internal fun SQLiteDatabase.remapText(old: Book, before: TextIndex, after: TextIndex, revision: Long): Pair<Int, Int> {
-    val notes = notesFor(old.id)
-    val bookmarks = savedBookmarks(old.id)
+internal fun SnapshotAnchors.plan(before: TextIndex, after: TextIndex): AnchorPlan {
     val wanted = buildSet {
-        add(old.page)
+        add(page)
         addAll(bookmarks)
         for (note in notes) note.page?.let { add(it) }
     }
     val matched = uniqueBlocks(before, after, wanted)
-    for (note in notes) {
+    val destinations = notes.associate { note ->
+        checkInterrupted()
         val start = note.page
         val last = note.endPage ?: start
         var dest = matched[start]
@@ -114,12 +126,21 @@ internal fun SQLiteDatabase.remapText(old: Book, before: TextIndex, after: TextI
             if (last > before.size || first + last - start > after.size ||
                 (start..last).any { before[it].text != after[first + it - start].text }) dest = null
         }
-        val end = if (dest != null && start != null && note.endPage != null) dest + note.endPage - start else null
+        note.id to dest
+    }
+    return AnchorPlan(this, matched, destinations)
+}
+
+internal fun SQLiteDatabase.remapText(old: Book, plan: AnchorPlan, revision: Long): Pair<Int, Int> {
+    val matched = plan.matched
+    for (note in plan.source.notes) {
+        val dest = plan.destinations[note.id]
+        val end = if (dest != null && note.page != null && note.endPage != null) dest + note.endPage - note.page else null
         execSQL("""UPDATE personal_notes SET page=?,end_page=?,revision=?,version=version+1
             WHERE book_id=? AND id=?""", arrayOf<Any?>(dest, end, revision, old.id, note.id))
     }
     delete("bookmarks", "book_id=?", arrayOf(old.id))
-    for (page in bookmarks) {
+    for (page in plan.source.bookmarks) {
         val dest = matched[page]
         if (dest != null) execSQL("INSERT OR IGNORE INTO bookmarks(book_id,page) VALUES(?,?)", arrayOf<Any>(old.id, dest))
         else execSQL("INSERT OR IGNORE INTO unmapped_bookmarks(book_id,revision,page) VALUES(?,?,?)",

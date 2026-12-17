@@ -1,8 +1,6 @@
 package cn.yuegou.app
 
 import android.content.Context
-import android.graphics.Paint
-import android.graphics.pdf.PdfDocument
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -14,9 +12,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import cn.yuegou.storage.*
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.commonmark.ext.gfm.tables.TablesExtension
@@ -64,8 +59,10 @@ internal fun targets(format: BookFormat) = when (format) {
         if (uri == null) work.message = "已取消"
         else work.start { check -> withContext(Dispatchers.IO) {
             val name = safeOutputStem(book.name) + "." + selected.ext
-            val actual = NewOutputDirectory(ctx.contentResolver,uri).write(name,selected.mime) { output ->
-                convertDocument(ctx,book,source,selected,range,output,check)
+            val actual = withConversion(ctx,book,source,selected,range,check) { ready ->
+                NewOutputDirectory(ctx.contentResolver,uri).write(name,selected.mime) { output ->
+                    ready.inputStream().use { copyOriginal(it,output,check) }
+                }
             }
             "已转换：$actual"
         } }
@@ -209,35 +206,44 @@ internal class ProseRenderer {
 
 internal fun convertDocument(ctx: Context, book: Book, source: File, target: Target, range: String,
                              output: OutputStream, check: () -> Unit) {
+    withConversion(ctx,book,source,target,range,check) { ready ->
+        ready.inputStream().use { copyOriginal(it,output,check) }
+        output.flush()
+        check()
+    }
+}
+
+private fun <T> withConversion(ctx: Context, book: Book, source: File, target: Target, range: String,
+                                check: () -> Unit, deliver: (File) -> T): T {
     require(!book.encrypted && target in targets(book.format)) { "此资料不可转换" }
     check()
+    return stagedOutput(ctx,check,deliver) { file ->
+        val count = file.outputStream().buffered().use { output ->
+            writeConversion(ctx,book,source,target,range,output,check)
+        }
+        if (count != null) verifyPdf(file,count,check)
+        else verifyUtf8(file,check)
+    }
+}
+
+private fun writeConversion(ctx: Context, book: Book, source: File, target: Target, range: String,
+                            output: OutputStream, check: () -> Unit): Int? {
     val writer = output.bufferedWriter()
     if (book.format == BookFormat.PDF) {
-        PDFBoxResourceLoader.init(ctx.applicationContext)
-        PDDocument.load(source).use { pdf ->
-            require(!pdf.isEncrypted && pdf.currentAccessPermission.canExtractContent()) { "禁止提取文字" }
-            val pages = if (range.isBlank()) 1..pdf.numberOfPages else parseOutputPages(range,pdf.numberOfPages)
-            val stripper = PDFTextStripper()
-            for (page in pages) {
-                check()
-                stripper.startPage = page
-                stripper.endPage = page
-                val text = cleanUrls(stripper.getText(pdf))
-                require(text.isNotBlank()) { "第 $page 页没有可提取的文字层，请调整页码范围" }
-                if (target == Target.Markdown) {
-                    writer.appendLine("## 第 $page 页")
-                    text.lineSequence().forEach { writer.appendLine("    $it") }
-                } else writer.appendLine(text)
-            }
+        extractPdfText(ctx,source,range,check) { page, text ->
+            if (target == Target.Markdown) {
+                writer.appendLine("## 第 $page 页")
+                text.lineSequence().forEach { writer.appendLine("    $it") }
+            } else writer.appendLine(text)
         }
         check()
         writer.flush()
         check()
-        return
+        return null
     }
     val library = Library(ctx)
     require(library.file(book) == source) { "资料已更新，请重新选择" }
-    val pages = if (target == Target.PDF) Typesetter(check) else null
+    val pages = if (target == Target.PDF) Typesetter(ctx,check) else null
     try {
         if (target == Target.HTML) writer.appendLine("""<!doctype html><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'"><title>阅构</title>""")
         val renderer = ProseRenderer()
@@ -292,49 +298,9 @@ internal fun convertDocument(ctx: Context, book: Book, source: File, target: Tar
         }
         flush()
         check()
-        if (pages != null) pages.finish(output) else writer.flush()
+        if (pages != null) return pages.finish(output)
+        writer.flush()
         check()
+        return null
     } finally { pages?.close() }
-}
-
-private class Typesetter(val check: () -> Unit) : AutoCloseable {
-    private val pdf = PdfDocument()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 12f }
-    private var page: PdfDocument.Page? = null
-    private var number = 0
-    private var baseline = 0f
-    fun add(value: String) {
-        value.reader().buffered().forEachLine { line ->
-            var offset = 0
-            do {
-                check()
-                if (page == null || baseline > 800) {
-                    page?.let(pdf::finishPage)
-                    page = pdf.startPage(PdfDocument.PageInfo.Builder(595,842,++number).create())
-                    baseline = 50f
-                }
-                if (line.isNotEmpty()) {
-                    // Bound Android's shaping work even for an unbroken line.
-                    var end = minOf(offset + 512, line.length)
-                    if (end < line.length && line[end - 1].isHighSurrogate()) end--
-                    var count = paint.breakText(line,offset,end,true,515f,null).coerceAtLeast(1)
-                    if (offset + count < line.length && line[offset+count-1].isHighSurrogate())
-                        count += if (count==1) 1 else -1
-                    page!!.canvas.drawText(line,offset,offset+count,40f,baseline,paint)
-                    offset += count
-                }
-                baseline += 18
-            } while (offset < line.length)
-        }
-    }
-    fun finish(output: OutputStream) {
-        require(number > 0) { "没有可转换的正文" }
-        page?.let(pdf::finishPage)
-        page = null
-        pdf.writeTo(output)
-    }
-    override fun close() {
-        page?.let(pdf::finishPage)
-        pdf.close()
-    }
 }

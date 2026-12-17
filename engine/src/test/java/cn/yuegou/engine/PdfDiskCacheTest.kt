@@ -59,4 +59,49 @@ class PdfDiskCacheTest {
         assertNull(PdfDiskCache.forReading(files.root, id, 0, id, encrypted=false, preview=true))
         assertTrue(files.root.listFiles()!!.isEmpty())
     }
+
+    @Test fun searchReadsOnlyHitsOnReopenAndRepairsOneDamagedSegment() {
+        val parsed = mutableListOf<Int>()
+        val resolved = mutableListOf<Int>()
+        fun search() = cache().segments().use { segments ->
+            searchPages(1..65,"引文",{},cache = segments) { _, n ->
+                parsed += n
+                val text = if (n == 33) "x引 \n文 引文" else "正文"
+                ContentPage(n,text,emptyList(),emptyList()) {
+                    resolved += n
+                    listOf(Glyph(1,2,ContentRect(0f,.1f,.5f,.9f)))
+                }
+            }
+        }
+        val cold = search()
+        assertEquals((1..65).toList(),parsed)
+        assertEquals(listOf(33),resolved)
+        assertEquals(listOf(1 to 5, 6 to 8),cold.hits.map { it.start to it.end })
+        assertEquals(1,cold.hits.first().rects.size)
+        assertEquals(3,files.root.walk().count { it.isFile })
+        parsed.clear()
+        assertEquals(cold,search())
+        assertEquals(listOf(33),parsed)
+        files.root.walk().single { it.name == "search-1" }.writeBytes(ByteArray(12))
+        parsed.clear()
+        assertEquals(cold,search())
+        assertEquals((33..64).toList(),parsed)
+        parsed.clear()
+        assertEquals(cold,search())
+        assertEquals(listOf(33),parsed)
+    }
+
+    @Test fun partialSegmentKeepsBlankTextDistinctFromMissingAndRejectsOverflow() {
+        cache().segments().use { segment ->
+            segment.put(1,"")
+            segment.put(3,"保留")
+            segment.put(4,"图".repeat(750_000))
+        }
+        cache().segments().use { segment ->
+            assertEquals("",segment[1])
+            assertNull(segment[2])
+            assertEquals("保留",segment[3])
+            assertNull(segment[4])
+        }
+    }
 }

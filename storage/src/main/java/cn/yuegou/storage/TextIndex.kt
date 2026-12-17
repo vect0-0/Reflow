@@ -1,6 +1,7 @@
 package cn.yuegou.storage
 
 import java.io.Closeable
+import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -12,7 +13,14 @@ import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
+import java.util.TreeMap
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.zip.CRC32
 import java.util.zip.CheckedInputStream
 import java.util.zip.CheckedOutputStream
@@ -34,6 +42,8 @@ private const val CHECKPOINT_BYTES = 26
 private const val WINDOW = 16 * 1024
 private const val FRAGMENT = 4096
 private const val BUDGET = 48L * 1024 * 1024
+private const val SEEK_BUDGET = BUDGET / 12
+private const val SEEK_INTERVAL = 16
 
 // Persist parser state at sparse byte checkpoints, not one object or string per source line.
 private data class Checkpoint(
@@ -43,14 +53,160 @@ private data class Checkpoint(
 
 private data class Structure(val points: List<Checkpoint>, val count: Int)
 
+private data class TextStamp(val key: Any?, val size: Long, val modified: FileTime) {
+    fun verify(file: File, source: RandomAccessFile) {
+        if (source.length() != size || stamp(file) != this)
+            throw IOException("资料版本已更改，请重新打开")
+    }
+}
+
+private fun stamp(file: File): TextStamp {
+    val attrs = Files.readAttributes(file.toPath(),BasicFileAttributes::class.java)
+    return TextStamp(attrs.fileKey(),attrs.size(),attrs.lastModifiedTime())
+}
+
+// Reader, search cursor and background completion share a single traversal per version.
+// Each step holds this job's lock for one bounded window, never the catalog lock.
+private class Rebuild(skip: Int, sparse: Structure?) {
+    class PastEnd : IOException("文本段数已更改，请返回书架重新打开")
+    private class Window(val start: Checkpoint, var next: Checkpoint? = null)
+    private val windows = TreeMap<Int, Window>()
+    val result = CompletableFuture<Structure>()
+
+    init {
+        windows[1] = Window(Checkpoint(skip.toLong()))
+        sparse?.points?.forEach { windows[it.page] = Window(it.copy(heading = false)) }
+    }
+
+    @Synchronized private fun advance(window: Window, source: RandomAccessFile, scanner: Scanner): Checkpoint {
+        window.next?.let { return it }
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+        if (window.start.byte >= scanner.length) throw PastEnd()
+        val next = scanner.scan(source,window.start,null)
+        val start = next.copy(heading = false)
+        if (windows.getOrPut(start.page) { Window(start) }.start != start)
+            throw IOException("文本索引已失效，请重新打开")
+        window.next = next
+        return next
+    }
+
+    fun locate(page: Int, source: RandomAccessFile, scanner: Scanner, closed: () -> Boolean = { false }): Checkpoint {
+        while (true) {
+            if (closed()) throw InterruptedIOException()
+            val window = synchronized(this) { requireNotNull(windows.floorEntry(page)).value }
+            if (advance(window,source,scanner).page > page) return window.start
+        }
+    }
+
+    fun build(source: RandomAccessFile, scanner: Scanner): Structure {
+        val points = ArrayList<Checkpoint>()
+        var window = synchronized(this) { windows.getValue(1) }
+        while (window.start.byte < scanner.length) {
+            val next = advance(window,source,scanner)
+            points.add(window.start.copy(heading = next.heading))
+            window = synchronized(this) { windows.getValue(next.page) }
+        }
+        return Structure(points,window.start.page - 1)
+    }
+
+    fun await(): Structure = try {
+        result.get()
+    } catch (failure: ExecutionException) {
+        throw failure.cause ?: failure
+    }
+
+    fun fail(path: File, failure: Throwable) {
+        active.remove(path,this)
+        result.completeExceptionally(failure)
+    }
+
+    fun finish(path: File, seek: File, digest: ByteArray, skip: Int, file: File, original: TextStamp,
+               input: RandomAccessFile, scanner: Scanner) {
+        original.verify(file,input)
+        // A previous owner may have published between our cache read and election.
+        val full = loadIndex(path,digest,scanner.length,skip) ?: build(input,scanner).also { index ->
+            original.verify(file,input)
+            try {
+                saveIndex(path,digest,index,BUDGET - SEEK_BUDGET)
+                if (index.points.size > SEEK_INTERVAL) {
+                    val subset = index.points.filterIndexed { i,_ -> i % SEEK_INTERVAL == 0 }
+                    saveIndex(seek,digest,Structure(subset,index.count),SEEK_BUDGET)
+                }
+            } catch (_: IOException) { /* Keep the verified in-memory structure. */ }
+        }
+        active.remove(path,this)
+        result.complete(full)
+    }
+
+    companion object {
+        val active = ConcurrentHashMap<File,Rebuild>()
+        val worker = Executors.newSingleThreadExecutor { r -> Thread(r,"text-index").apply { isDaemon = true } }
+    }
+}
+
+/** Only reuse the decoded sparse table if the complete checked file still matches. */
+private object Structures {
+    private class Entry(val bytes: ByteArray, val index: Structure) {
+        val cost = bytes.size + index.points.size * 64 + 256
+    }
+    private const val LIMIT = 4 * 1024 * 1024
+    private val recent = LinkedHashMap<File,Entry>(4,.75f,true)
+    private var bytes = 0
+
+    @Synchronized fun clear() {
+        recent.clear()
+        bytes = 0
+    }
+
+    @Synchronized fun find(path: File, raw: ByteArray): Structure? =
+        recent[path]?.takeIf { it.bytes.contentEquals(raw) }?.index
+
+    @Synchronized fun remember(path: File, raw: ByteArray, index: Structure) {
+        val entry = Entry(raw,index)
+        if (entry.cost > LIMIT) return
+        bytes -= recent.put(path,entry)?.cost ?: 0
+        bytes += entry.cost
+        while (bytes > LIMIT) bytes -= recent.remove(recent.keys.first())!!.cost
+    }
+}
+
 /** The cache key is the verified content digest, not the (renamable) staging file path. */
 class TextIndex private constructor(
     private val source: RandomAccessFile,
     val encoding: String,
-    private val structure: Structure,
-    private val scanner: Scanner
+    @Volatile private var structure: Structure,
+    private val scanner: Scanner,
+    private val file: File,
+    private val original: TextStamp,
+    val cacheHit: Boolean,
+    private val sequential: Boolean = false,
+    @Volatile private var rebuild: Rebuild? = null
 ) : Closeable {
     val size: Int get() = structure.count
+    val complete: Boolean get() = rebuild == null
+
+    /** Wait off the UI thread before allowing a provisional reader to write anchors. */
+    fun awaitComplete() {
+        val pending = rebuild ?: return
+        val full = pending.await()
+        if (full.count != size) throw IOException("文本段数已更改，请重新打开")
+        structure = full
+        rebuild = null
+    }
+
+    /** The search cursor shares only immutable checkpoints, never the reader's seek or LRU. */
+    fun cursor(): TextIndex {
+        val other = RandomAccessFile(file,"r")
+        try {
+            original.verify(file,other)
+            val pending = rebuild
+            return TextIndex(other,encoding,structure,Scanner(encoding,scanner.length,scanner.markdown),
+                file,original,cacheHit,true,pending)
+        } catch (e: Throwable) {
+            other.close()
+            throw e
+        }
+    }
 
     internal fun reliableThrough(recordedSize: Int): Int {
         if (recordedSize == size) return size
@@ -97,23 +253,27 @@ class TextIndex private constructor(
         return result.toString()
     }
     private val hot = LinkedHashMap<Int, List<TextBlock>>(4, .75f, true)
-    private var current = -1
+    private var current = 0
+    @Volatile private var closed = false
 
     @Synchronized
     operator fun get(page: Int): TextBlock {
         require(page in 1..size) { "文本位置已失效" }
-        val points = structure.points
-        if (current < 0 || points[current].page > page || (current + 1 < points.size && page >= points[current + 1].page)) {
+        hot[current]?.getOrNull(page - current)?.let { return it }
+        val pending = rebuild
+        if (pending?.result?.isDone == true) awaitComplete()
+        val point = if (pending != null && !complete) pending.locate(page,source,scanner) { closed } else {
+            val points = structure.points
             val pos = points.binarySearchBy(page) { it.page }
-            current = if (pos >= 0) pos else -pos - 2
+            points[if (pos >= 0) pos else -pos - 2]
         }
-        val point = points[current]
+        current = point.page
         val offset = page - point.page
         hot[current]?.getOrNull(offset)?.let { return it }
         // Short lines can pack thousands of paragraphs into one checkpoint. Only
         // decode through the first viewport until another reader needs the rest.
-        val limit = if (hot.isEmpty()) offset + 48 else Int.MAX_VALUE
-        if (hot.size >= 3 && current !in hot) hot.remove(hot.keys.first())
+        val limit = if (!sequential && hot.isEmpty()) offset + 48 else Int.MAX_VALUE
+        if (hot.size >= (if (sequential) 1 else 3) && current !in hot) hot.remove(hot.keys.first())
         val result = ArrayList<TextBlock>()
         scanner.scan(source, point, result, limit)
         hot[current] = result
@@ -121,6 +281,7 @@ class TextIndex private constructor(
     }
 
     fun headingPages(): Sequence<Int> = sequence {
+        awaitComplete()
         for ((i, point) in structure.points.withIndex()) {
             if (point.heading) for (page in point.page until (structure.points.getOrNull(i+1)?.page ?: size+1)) {
                 if (get(page).kind == TextKind.HEADING && get(page).lineOffset == 0) yield(page)
@@ -128,13 +289,17 @@ class TextIndex private constructor(
         }
     }
 
-    @Synchronized
     override fun close() {
-        hot.clear()
-        source.close()
+        closed = true
+        synchronized(this) {
+            hot.clear()
+            source.close()
+        }
     }
 
     companion object {
+        fun trimStructures() = Structures.clear()
+
         private fun identity(name: String, key: String, markdown: Boolean, length: Long) =
             MessageDigest.getInstance("SHA-256").digest("$SCHEMA:$key:$name:$markdown:$length".toByteArray())
 
@@ -143,19 +308,35 @@ class TextIndex private constructor(
 
         // Only a fast path for the catalog count. Opening the reader still verifies the complete CRC.
         internal fun matchesCount(file: File, encoding: String, cacheDir: File, key: String,
-                                  markdown: Boolean, pages: Int): Boolean {
-            val digest = identity(encoding, key, markdown, file.length())
+                                  markdown: Boolean, pages: Int, allowMissing: Boolean = false): Boolean {
+            val length = file.length()
+            val digest = identity(encoding, key, markdown, length)
+            val index = indexFile(cacheDir,digest)
             return try {
-                DataInputStream(indexFile(cacheDir, digest).inputStream()).use { input ->
+                DataInputStream(index.inputStream()).use { input ->
                     val saved = ByteArray(digest.size)
                     input.readFully(saved)
-                    digest.contentEquals(saved) && input.readInt() == pages
+                    if (!digest.contentEquals(saved)) return allowMissing
+                    if (input.readInt() == pages) return true
+                    if (!allowMissing) return false
+                    // A corrupt count must not force synchronous reconstruction before first paint.
+                    val header = ByteArray(minOf(length,3L).toInt())
+                    DataInputStream(file.inputStream()).use { it.readFully(header) }
+                    val skip = encodings(header,encoding).firstOrNull()?.second ?: return false
+                    loadIndex(index,digest,length,skip)?.count?.let { it == pages } ?: true
                 }
-            } catch (_: IOException) { false }
+            } catch (_: IOException) { allowMissing }
         }
 
-        fun open(file: File, encoding: String?, cacheDir: File, key: String, markdown: Boolean): TextIndex {
+        fun open(file: File, encoding: String?, cacheDir: File, key: String, markdown: Boolean): TextIndex =
+            open(file,encoding,cacheDir,key,markdown,0,0)
+
+        internal fun open(file: File, encoding: String?, cacheDir: File, key: String,
+                          markdown: Boolean, pages: Int, first: Int): TextIndex {
             require(key.isNotBlank())
+            val progressive = pages > 0
+            if (progressive) require(encoding != null && first in 1..pages)
+            val original = stamp(file)
             val source = RandomAccessFile(file, "r")
             try {
                 val length = source.length()
@@ -166,20 +347,50 @@ class TextIndex private constructor(
                     val scanner = Scanner(name, length, markdown)
                     val digest = identity(name, key, markdown, length)
                     val path = indexFile(cacheDir, digest)
-                    val cached = if (path.isFile) try {
-                        readIndex(path, digest, length, skip)
-                    } catch (_: IOException) { null }
-                    catch (_: IllegalArgumentException) { null }
-                    else null
+                    val cached = loadIndex(path,digest,length,skip)
                     if (cached != null) {
+                        if (progressive && cached.count != pages) throw IOException("文本段数已更改，请重新打开")
                         path.setLastModified(System.currentTimeMillis())
-                        return TextIndex(source, name, cached, scanner)
+                        return TextIndex(source, name, cached, scanner, file, original, true)
                     }
-                    val index = try { scanner.build(source, skip) }
-                    catch (_: CharacterCodingException) { continue }
-                    try { saveIndex(path, digest, index) }
-                    catch (_: IOException) { /* The in-memory index remains valid when cache storage is full. */ }
-                    return TextIndex(source, name, index, scanner)
+                    val seek = File(File(cacheDir,"text-seek"),path.name)
+                    val sparse = if (progressive) loadIndex(seek,digest,length,skip)?.takeIf { it.count == pages } else null
+                    val candidate = Rebuild(skip,sparse)
+                    val job = Rebuild.active.putIfAbsent(path,candidate) ?: candidate
+                    if (job === candidate) {
+                        try {
+                            if (progressive) {
+                                original.verify(file,source)
+                                try {
+                                    job.locate(first,source,scanner)
+                                } catch (stale: Rebuild.PastEnd) {
+                                    // A stale resume point cannot be displayed. Publish the checked count so
+                                    // the next catalog open can repair the mapping instead of failing forever.
+                                    job.finish(path,seek,digest,skip,file,original,source,scanner)
+                                    throw stale
+                                }
+                                Rebuild.worker.execute {
+                                    try {
+                                        RandomAccessFile(file,"r").use {
+                                            job.finish(path,seek,digest,skip,file,original,it,Scanner(name,length,markdown))
+                                        }
+                                    } catch (failure: Throwable) { job.fail(path,failure) }
+                                }
+                            } else job.finish(path,seek,digest,skip,file,original,source,scanner)
+                        } catch (failure: Throwable) {
+                            job.fail(path,failure)
+                            if (progressive) throw failure
+                        }
+                    }
+                    if (progressive) {
+                        if (job !== candidate) {
+                            original.verify(file,source)
+                            job.locate(first,source,scanner)
+                        }
+                        return TextIndex(source,name,Structure(emptyList(),pages),scanner,file,original,false,rebuild = job)
+                    }
+                    val index = try { job.await() } catch (_: CharacterCodingException) { continue }
+                    return TextIndex(source,name,index,scanner,file,original,false)
                 }
                 throw IOException(INVALID_ENCODING)
             } catch (e: Throwable) {
@@ -190,7 +401,13 @@ class TextIndex private constructor(
     }
 }
 
-private fun saveIndex(path: File, digest: ByteArray, index: Structure) {
+private fun loadIndex(path: File, digest: ByteArray, length: Long, skip: Int): Structure? =
+    if (path.isFile) try { readIndex(path,digest,length,skip) }
+    catch (_: IOException) { null }
+    catch (_: IllegalArgumentException) { null }
+    else null
+
+private fun saveIndex(path: File, digest: ByteArray, index: Structure, budget: Long) {
     val folder = requireNotNull(path.parentFile)
     folder.mkdirs()
     val tmp = File.createTempFile("build", ".tmp", folder)
@@ -215,14 +432,25 @@ private fun saveIndex(path: File, digest: ByteArray, index: Structure) {
         var used = 0L
         folder.listFiles()?.filter { it.extension == "idx" }?.sortedByDescending { it.lastModified() }?.forEach {
             used += it.length()
-            if (used > BUDGET) it.delete()
+            if (used > budget) it.delete()
         }
     } finally { tmp.delete() }
 }
 
 private fun readIndex(path: File, digest: ByteArray, length: Long, skip: Int): Structure {
+    val byteCount = path.length()
+    val raw = if (byteCount in 48..1024L * 1024) ByteArray(byteCount.toInt()).also { bytes ->
+        DataInputStream(path.inputStream()).use { stream ->
+            stream.readFully(bytes)
+            require(stream.read() == -1)
+        }
+        require(bytes.copyOf(digest.size).contentEquals(digest))
+        // Exact equality includes the header and the verified trailing CRC; mtime is not sufficient.
+        Structures.find(path,bytes)?.let { return it }
+    } else null
     val crc = CRC32()
-    return DataInputStream(CheckedInputStream(path.inputStream().buffered(), crc)).use { input ->
+    val stream = raw?.let { ByteArrayInputStream(it) } ?: path.inputStream().buffered()
+    return DataInputStream(CheckedInputStream(stream, crc)).use { input ->
         require(ByteArray(digest.size).also(input::readFully).contentEquals(digest))
         val total = input.readInt()
         val count = input.readInt()
@@ -245,80 +473,56 @@ private fun readIndex(path: File, digest: ByteArray, length: Long, skip: Int): S
             points.add(p)
         }
         require(crc.value == input.readLong())
-        Structure(points, total)
+        Structure(points, total).also { if (raw != null) Structures.remember(path,raw,it) }
     }
 }
 
-private class Scanner(name: String, private val length: Long, private val markdown: Boolean) {
+private class Scanner(name: String, val length: Long, val markdown: Boolean) {
     private val decoder = charset(name).newDecoder()
     private val stride = if (name.startsWith("UTF-16")) 2 else 1
-    private val be = name == "UTF-16BE"
     private val utf8 = name == "UTF-8"
     private val bytes = ByteArray(WINDOW + 2 * FRAGMENT + 4)
-    private val charset = charset(name)
     private val input = ByteBuffer.wrap(bytes)
-    private val output = CharBuffer.allocate(FRAGMENT)
+    private val output = CharBuffer.allocate(bytes.size)
+    private val chars = output.array()
 
     private fun tableDivider(pos: Int, end: Int): Boolean {
         var start = pos
-        if (newline(start,end) == 13) start += stride
-        if (newline(start,end) == 10) start += stride
+        if (start < end && chars[start] == '\r') start++
+        if (start < end && chars[start] == '\n') start++
         var i = start
-        while (i < end && i - start <= FRAGMENT && newline(i,end) == 0) i += stride
-        if (i > end || i == start || i - start > FRAGMENT) return false
-        val text = String(bytes,start,i-start,charset).trim()
-        return '|' in text && text.trim('|').split('|').all {
-            val dashes = it.trim().removePrefix(":").removeSuffix(":")
-            dashes.isNotEmpty() && dashes.all { c -> c == '-' }
+        var pipe = false
+        while (i < end && i - start <= FRAGMENT / stride && chars[i] != '\r' && chars[i] != '\n') {
+            if (chars[i++] == '|') pipe = true
         }
+        if (!pipe || i - start > FRAGMENT / stride) return false
+        while (i > start && chars[i-1].isWhitespace()) i--
+        while (start < i && chars[start].isWhitespace()) start++
+        while (start < i && chars[start] == '|') start++
+        while (i > start && chars[i-1] == '|') i--
+        if (i == start) return false
+        while (start < i) {
+            while (start < i && chars[start].isWhitespace()) start++
+            if (start < i && chars[start] == ':') start++
+            val firstDash = start
+            while (start < i && chars[start] == '-') start++
+            if (start == firstDash) return false
+            if (start < i && chars[start] == ':') start++
+            while (start < i && chars[start].isWhitespace()) start++
+            if (start < i && chars[start++] != '|') return false
+        }
+        return true
     }
 
-    fun build(source: RandomAccessFile, skip: Int): Structure {
-        val points = ArrayList<Checkpoint>()
-        var cursor = Checkpoint(skip.toLong())
-        while (cursor.byte < length) {
-            if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
-            val next = scan(source, cursor, null)
-            points.add(cursor.copy(heading = next.heading))
-            cursor = next
-        }
-        return Structure(points, cursor.page - 1)
-    }
-
-    private fun newline(pos: Int, end: Int): Int {
-        if (pos + stride > end) return 0
-        if (stride == 2 && bytes[pos + if (be) 0 else 1] != 0.toByte()) return 0
-        return when (bytes[pos + if (be) 1 else 0].toInt()) {
-            10 -> 10
-            13 -> 13
-            else -> 0
-        }
-    }
-
-    // Android ICU may consume a partial character on underflow. Restart the decoder only
-    // at a complete character, so that checkpoints can be decoded independently on any API.
-    private fun completePrefix(start: Int, end: Int): Int {
-        if (utf8) {
-            var cut = end
-            while (cut > start && end - cut < 3 && (bytes[cut].toInt() and 0xc0) == 0x80) cut--
-            return cut
-        }
-        if (stride == 2) {
-            val high = bytes[end - if (be) 2 else 1].toInt() and 0xff
-            return if (high in 0xd8..0xdb) end - 2 else end
-        }
-        // GB18030 lead and trail bytes overlap; walk forward from the previous known boundary.
-        var cut = start
-        while (cut < end) {
-            val width = when {
-                (bytes[cut].toInt() and 0xff) !in 0x81..0xfe -> 1
-                bytes[cut + 1].toInt() in 0x30..0x39 -> 4
-                else -> 2
-            }
-            if (cut + width > end) break
-            cut += width
-        }
-        return cut
+    // Advance only at known code point boundaries. A GB18030 four-byte code can
+    // represent either a BMP character or a surrogate pair.
+    private fun width(pos: Int, c: Char): Int = when {
+        stride == 2 -> if (c.isHighSurrogate()) 4 else 2
+        c < '\u0080' -> 1
+        utf8 -> if (c < '\u0800') 2 else if (c.isHighSurrogate()) 4 else 3
+        (bytes[pos].toInt() and 0xff) !in 0x81..0xfe -> 1
+        bytes[pos + 1].toInt() in 0x30..0x39 -> 4
+        else -> 2
     }
 
     fun scan(source: RandomAccessFile, point: Checkpoint, destination: MutableList<TextBlock>?,
@@ -326,6 +530,22 @@ private class Scanner(name: String, private val length: Long, private val markdo
         source.seek(point.byte)
         val count = minOf(bytes.size.toLong(), length - point.byte).toInt()
         source.readFully(bytes,0,count)
+        // Decode the entire window once. A trailing partial character belongs
+        // to the lookahead only and is read again from the next checkpoint.
+        val eof = point.byte + count == length
+        input.clear()
+        input.limit(count)
+        output.clear()
+        val status = decoder.reset().decode(input,output,eof)
+        if (status.isError) status.throwException()
+        if (status.isOverflow || eof && input.hasRemaining()) throw CharacterCodingException()
+        if (eof) {
+            val flushed = decoder.flush(output)
+            if (flushed.isError) flushed.throwException()
+            if (flushed.isOverflow) throw CharacterCodingException()
+        }
+        val end = output.position()
+        var charPos = 0
         var pos = 0
         var page = point.page
         var offset = point.offset
@@ -335,58 +555,60 @@ private class Scanner(name: String, private val length: Long, private val markdo
         var heading = false
         while (pos < WINDOW && pos < count && page - point.page < limitBlocks) {
             val start = pos
-            val limit = minOf(count, pos + FRAGMENT)
-            while (pos < limit && newline(pos, count) == 0) pos += stride
-            if (pos > count) throw CharacterCodingException()
-            val separator = newline(pos,count)
-            val split = separator == 0 && point.byte + pos < length
-            if (split) pos = completePrefix(start, pos)
-            input.limit(pos)
-            input.position(start)
-            output.clear()
-            val status = decoder.reset().decode(input,output,true)
-            if (status.isError) status.throwException()
-            if (status.isOverflow || input.hasRemaining()) throw CharacterCodingException()
-            val flushed = decoder.flush(output)
-            if (flushed.isError) flushed.throwException()
-            if (flushed.isOverflow) throw CharacterCodingException()
-            if (pos == start && separator == 0) throw CharacterCodingException()
-            output.flip()
-            for (i in 0 until output.limit()) if (output[i] == '\u0000') throw IOException("不是有效文本")
-            val text = if (destination != null || markdown) output.toString() else ""
+            val from = charPos
+            var pipe = false
+            while (charPos < end) {
+                val c = chars[charPos]
+                if (c == '\r' || c == '\n') break
+                if (c == '\u0000') throw IOException("不是有效文本")
+                val next = pos + width(pos,c)
+                if (next > start + FRAGMENT) break
+                if (markdown && c == '|' && (charPos == from || chars[charPos-1] != '\\')) pipe = true
+                charPos += if (c.isHighSurrogate()) 2 else 1
+                pos = next
+            }
+            if (charPos == end && pos != count || pos > count) throw CharacterCodingException()
+            val separator = charPos < end && (chars[charPos] == '\n' || chars[charPos] == '\r')
+            val split = !separator && point.byte + pos < length
+            if (pos == start && !separator) throw CharacterCodingException()
             if (markdown && offset == 0) {
-                val t = text.trimStart()
-                val marker = t.firstOrNull()
+                var first = from
+                while (first < charPos && chars[first].isWhitespace()) first++
+                val marker = if (first < charPos) chars[first] else '\u0000'
+                var run = first
+                while (run < charPos && chars[run] == marker) run++
+                val n = run - first
+                var last = charPos
+                while (last > first && chars[last-1].isWhitespace()) last--
                 val prev = kind
                 kind = when {
                     fence == 1 -> {
-                        if (t.trimEnd().endsWith("$$")) fence = 0
+                        if (last - first >= 2 && chars[last-1] == '$' && chars[last-2] == '$') fence = 0
                         TextKind.MATH
                     }
                     fence != 0 -> {
                         val close = if (fence > 0) '`' else '~'
-                        if (marker == close && t.trimEnd().let { it.length >= kotlin.math.abs(fence) && it.all { c -> c == close } }) {
+                        if (marker == close && n >= kotlin.math.abs(fence) && run == last) {
                             fence = 0
                             TextKind.FENCE
                         } else TextKind.CODE
                     }
-                    t.startsWith("```") || t.startsWith("~~~") -> {
-                        fence = t.takeWhile { it == marker }.length * if (marker == '~') -1 else 1
+                    (marker == '`' || marker == '~') && n >= 3 -> {
+                        fence = if (marker == '~') -n else n
                         group = page
                         TextKind.FENCE
                     }
-                    t.startsWith("$$") -> {
-                        if (!t.drop(2).trimEnd().endsWith("$$")) fence = 1
+                    marker == '$' && n >= 2 -> {
+                        if (last - first < 4 || chars[last-1] != '$' || chars[last-2] != '$') fence = 1
                         group = page
                         TextKind.MATH
                     }
-                    marker == '#' && t.takeWhile { it == '#' }.length.let { it in 1..6 && (it == t.length || t[it].isWhitespace()) } -> {
+                    marker == '#' && n in 1..6 && (run == charPos || chars[run].isWhitespace()) -> {
                         heading = true
                         TextKind.HEADING
                     }
                     marker == '>' -> TextKind.QUOTE
-                    t.indices.any { t[it] == '|' && (it == 0 || t[it-1] != '\\') } &&
-                        (prev == TextKind.TABLE || separator != 0 && tableDivider(pos,count)) -> {
+                    pipe && (prev == TextKind.TABLE || separator && tableDivider(charPos,end)) -> {
                         if (prev != TextKind.TABLE) group = page
                         TextKind.TABLE
                     }
@@ -394,12 +616,15 @@ private class Scanner(name: String, private val length: Long, private val markdo
                 }
                 if (kind == TextKind.BODY || kind == TextKind.HEADING || kind == TextKind.QUOTE) group = 0
             }
-            destination?.add(TextBlock(text, point.byte + start, offset, split, kind, group))
-            offset = if (split) offset + output.limit() else 0
+            destination?.add(TextBlock(String(chars,from,charPos-from), point.byte + start, offset, split, kind, group))
+            offset = if (split) offset + (charPos - from) else 0
             page++
-            if (separator != 0) {
+            if (separator) {
                 pos += stride
-                if (separator == 13 && newline(pos,count) == 10) pos += stride
+                if (chars[charPos++] == '\r' && charPos < end && chars[charPos] == '\n') {
+                    pos += stride
+                    charPos++
+                }
                 if (point.byte + pos == length) {
                     destination?.add(TextBlock("", length, 0, false, TextKind.BODY, 0))
                     page++

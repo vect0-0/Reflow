@@ -28,6 +28,9 @@ data class ReadLine(
     val marks: List<InlineMark> = emptyList(),
     private val offsets: IntArray? = null
 ) {
+    val estimatedBytes: Int get() = 96 + text.length * 2 + (offsets?.size ?: 0) * 4 +
+        marks.sumOf { 48 + (it.url?.length ?: 0) * 2 }
+
     fun source(index: Int, end: Boolean = false): Int {
         if (offsets == null) return sourceStart + index
         return if (index == text.length || end && index > 0) offsets[index - 1] + 1 else offsets[index]
@@ -43,13 +46,20 @@ data class ReadLine(
 /** Resolves display fragments lazily. Only recent layout input is retained. */
 class TextDocument(val size: Int, private val load: (Int) -> ReadLine) {
     private val recent = LinkedHashMap<Int,ReadLine>(64,0.75f,true)
+    private var bytes = 0
+
+    fun trim() = synchronized(recent) {
+        recent.clear()
+        bytes = 0
+    }
     operator fun get(page: Int): ReadLine {
         require(page in 1..size)
         synchronized(recent) { recent[page]?.let { return it } }
         val line = load(page)
         synchronized(recent) {
-            if (recent.size >= 80) recent.remove(recent.keys.first())
-            recent[page] = line
+            bytes -= recent.put(page,line)?.estimatedBytes ?: 0
+            bytes += line.estimatedBytes
+            while (bytes > 512 * 1024) bytes -= recent.remove(recent.keys.first())!!.estimatedBytes
         }
         return line
     }

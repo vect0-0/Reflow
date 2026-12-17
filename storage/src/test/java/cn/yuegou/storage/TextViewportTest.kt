@@ -1,10 +1,15 @@
 package cn.yuegou.storage
 
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -12,6 +17,109 @@ import org.junit.rules.TemporaryFolder
 
 class TextViewportTest {
     @get:Rule val folder = TemporaryFolder()
+
+    @Test fun pastEndOnMissingIndexStillPublishesVerifiedCountForRepair() {
+        val file = folder.newFile()
+        file.writeText("first\nlast")
+        assertThrows(IOException::class.java) {
+            TextIndex.open(file,"UTF-8",folder.root,"stale",false,3,3).close()
+        }
+        assertFalse(TextIndex.matchesCount(file,"UTF-8",folder.root,"stale",false,3,allowMissing = true))
+        TextIndex.open(file,"UTF-8",folder.root,"stale",false).use { doc ->
+            assertTrue(doc.cacheHit)
+            assertEquals(2,doc.size)
+            assertEquals("last",doc[2].text)
+        }
+    }
+
+    @Test fun stampRejectsReplacedFileAndCatalogOnlyRepairsVerifiedCounts() {
+        val file = folder.newFile()
+        file.writeText("1\n2\n3")
+        fun trustedOrMissing() = TextIndex.matchesCount(file,"UTF-8",folder.root,"id",false,2,allowMissing = true)
+        assertTrue(trustedOrMissing())
+        TextIndex.open(file,"UTF-8",folder.root,"id",false).use { doc ->
+            assertFalse(trustedOrMissing())
+            val index = File(folder.root,"text-index").listFiles()!!.single()
+            RandomAccessFile(index,"rw").use { it.seek(32); it.writeInt(8) }
+            assertTrue(trustedOrMissing())
+            val replacement = folder.newFile()
+            replacement.writeText("a\nb\nc")
+            java.nio.file.Files.setLastModifiedTime(replacement.toPath(),java.nio.file.Files.getLastModifiedTime(file.toPath()))
+            java.nio.file.Files.move(replacement.toPath(),file.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            assertThrows(IOException::class.java) { doc.cursor().close() }
+        }
+    }
+
+    @Test fun concurrentReadersPrioritizeCheckedWindowsAndRecoverCorruptSeekTable() {
+        val file = folder.newFile()
+        file.bufferedWriter().use { out ->
+            out.write("# 开始\n~~~\n")
+            repeat(120_000) { out.write("# fenced line $it\n") }
+            out.write("~~~\n## 结束")
+        }
+        val pages = 120_004
+        fun read(first: Int) = TextIndex.open(file,"UTF-8",folder.root,"source",true,pages,first)
+        TextIndex.open(file,"UTF-8",folder.root,"source",true).use { assertEquals(pages,it.size) }
+        val index = File(folder.root,"text-index").listFiles()!!.single()
+        val seek = File(folder.root,"text-seek").listFiles()!!.single()
+        val expected = index.readBytes()
+        val expectedSeek = seek.readBytes()
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            repeat(2) { round ->
+                assertTrue(index.delete())
+                if (round == 1) RandomAccessFile(seek,"rw").use { it.seek(64); it.writeInt(0) }
+                val ready = CyclicBarrier(3)
+                val tasks = listOf(1,60_000,pages).map { target ->
+                    pool.submit {
+                        ready.await()
+                        read(target).use { doc ->
+                            val row = doc[target]
+                            assertEquals(when (target) {
+                                1 -> "# 开始"
+                                pages -> "## 结束"
+                                else -> "# fenced line ${target-3}"
+                            },row.text)
+                            doc.cursor().use { cursor ->
+                                assertEquals(TextKind.CODE,cursor[110_000].kind)
+                                assertEquals(2,cursor[110_000].group)
+                                assertEquals("# 开始",cursor[1].text)
+                            }
+                            doc.awaitComplete()
+                            assertTrue(doc.complete)
+                            assertEquals(listOf(1,pages),doc.headingPages().toList())
+                            assertEquals(row,doc[target])
+                        }
+                    }
+                }
+                tasks.forEach { it.get() }
+                assertArrayEquals(expected,index.readBytes())
+                assertArrayEquals(expectedSeek,seek.readBytes())
+            }
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun failedTailIsNeverPublishedAndCountMismatchNeverConfirmsAnchors() {
+        val file = folder.newFile()
+        file.writeText("a\n".repeat(100_000))
+        file.appendBytes(byteArrayOf(-1))
+        fun read() = TextIndex.open(file,"UTF-8",folder.root,"provisional",false,100_000,1)
+        read().use { doc ->
+            assertThrows(IOException::class.java) { doc.awaitComplete() }
+            assertFalse(doc.complete)
+        }
+        assertTrue(File(folder.root,"text-index").listFiles().isNullOrEmpty())
+        file.writeText("a\n".repeat(100_000) + "b")
+        read().use { doc ->
+            assertThrows(IOException::class.java) { doc.awaitComplete() }
+            assertFalse(doc.complete)
+        }
+        TextIndex.open(file,"UTF-8",folder.root,"provisional",false).use {
+            assertTrue(it.cacheHit)
+            assertEquals(100_001,it.size)
+            assertEquals("b",it[it.size].text)
+        }
+    }
 
     @Test fun a00LongTextRebuildsWithTheSameBytesAndAnchors() {
         val file = folder.newFile()

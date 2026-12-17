@@ -1,4 +1,4 @@
-"""Measure A00 fixtures through the dedicated probe on one authorized USB DVC-AN20."""
+"""A00: one authorized USB DVC-AN20, or an explicitly selected isolated emulator."""
 import argparse
 import hashlib
 import json
@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import re
 import shlex
-import statistics
 import subprocess
 import time
+from perf_report import parse_gestures, parse_runs, summarize
+from perf_capture import capture
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,11 +18,13 @@ APP = "cn.yuegou.app"
 CACHE = "cache/v21-measure"
 SAMPLES = ("paper.pdf", "pages.pdf", "mixed.pdf", "large.pdf", "scan.pdf",
            "protected.pdf", "record.txt", "readme.md", "long.txt", "article.html")
-COUNTS = {"warm": 6, "cold": 1, "miss": 5, "gesture": 1}
+COUNTS = {"warm": 6, "cold": 1, "miss": 5, "gesture": 1, "interaction": 5, "stability": 30, "startup": 1,
+          "conversion": 1}
+TARGET = ["-d"]
 
 
 def shell(*args):
-    return subprocess.check_output([ADB, "-d", "shell", shlex.join(args)],
+    return subprocess.check_output([ADB, *TARGET, "shell", shlex.join(args)],
                                    text=True, timeout=90).strip()
 
 
@@ -41,9 +44,12 @@ def apk_sha(package):
 
 def device(digest):
     model = shell("getprop", "ro.product.model").replace("_", "-")
-    if model != "DVC-AN20" or apk_sha(APP) != digest:
-        raise RuntimeError("USB handset model or candidate SHA-256 mismatch")
-    return {"model": model, "api": shell("getprop", "ro.build.version.sdk"),
+    isolated = TARGET[0] == "-s"
+    selected = (shell("getprop", "ro.kernel.qemu") == "1" or shell("getprop", "ro.boot.qemu") == "1"
+                if isolated else model == "DVC-AN20")
+    if not selected or apk_sha(APP) != digest:
+        raise RuntimeError("Device or candidate SHA-256 mismatch")
+    return {"model": model, "api": shell("getprop", "ro.build.version.sdk"), "emulator": isolated,
             "apk_sha256": digest, "test_apk_sha256": apk_sha(APP + ".test")}
 
 
@@ -88,7 +94,7 @@ def transfer(path, row):
     tmp = folder + "/fixture"
     try:
         with (ROOT / row["file"]).open("rb") as source:
-            subprocess.run([ADB, "-d", "shell", "-T", "run-as", APP, "dd", "bs=65536", "of=" + tmp],
+            subprocess.run([ADB, *TARGET, "shell", "-T", "run-as", APP, "dd", "bs=65536", "of=" + tmp],
                            stdin=source, timeout=900, check=True)
         if not remote_matches(tmp, row):
             raise RuntimeError("Incomplete USB transfer for " + path)
@@ -122,32 +128,110 @@ def stage(files):
         transfer(path, row)
 
 
-def measure(sample, row, mode, index, report):
+def measure(sample, row, mode, index, args):
     count = COUNTS[mode]
-    log = report / f"{sample}-{mode}-{index}.txt"
+    log = args.report / f"{sample}-{mode}-{index}.txt"
     shell("input", "keyevent", "KEYCODE_WAKEUP")
     policy = shell("dumpsys", "window", "policy")
     if "showing=true" in policy and "secure=false" in policy:
         shell("wm", "dismiss-keyguard")
-    command = [ADB, "-d", "shell", "am", "instrument", "-w",
+    command = [ADB, *TARGET, "shell", "am", "instrument", "-w",
+               "-e", "probe", args.probe,
+               "-e", "isolated", "yes" if args.emulator else "no",
+               "-e", "strict", "yes" if args.strict else "no",
+               "-e", "landscape", "yes" if args.landscape else "no",
                "-e", "stageHandset", "paper", "-e", "sample", sample,
                "-e", "mode", mode, "-e", "count", str(count),
                "-e", "fixtureHash", row["sha256"], "-e", "fixtureBytes", str(row["bytes"]),
                "-e", "class", APP + ".StageRegistrationUi",
                APP + ".test/androidx.test.runner.AndroidJUnitRunner"]
     start = time.monotonic()
-    with log.open("xb") as out:
-        try:
-            code = subprocess.run(command, timeout=900, stdout=out, stderr=subprocess.STDOUT).returncode
-        except subprocess.TimeoutExpired:
-            code = None
-            out.write(b"\nHost timeout after 900s; remote status unknown.\n")
-    text = log.read_text(errors="replace")
+    trace = log.with_suffix(".pftrace")
+    recorder = None
+    issues = []
+    if args.trace:
+        config = ('buffers: { size_kb: 8192 fill_policy: RING_BUFFER }\n'
+                  'data_sources: { config { name: "linux.ftrace" ftrace_config { '
+                  'ftrace_events: "ftrace/print" atrace_apps: "cn.yuegou.app" } } }\n'
+                  f'duration_ms: {args.trace * 1000}\n')
+        with trace.open("xb") as out:
+            recorder = subprocess.Popen([ADB, *TARGET, "shell", "-T", "perfetto", "--txt", "-c", "-", "-o", "-"],
+                                        stdin=subprocess.PIPE, stdout=out)
+        recorder.stdin.write(config.encode())
+        recorder.stdin.close()
+        time.sleep(1)
+    try:
+        code, text, attempt = capture([ADB, *TARGET], command, log, args.digest, args.test_digest)
+        if "event=monitor_failed" in text:
+            issues.append("monitor_failed")
+    finally:
+        if recorder:
+            try:
+                if recorder.wait(timeout=args.trace + 15):
+                    issues.append("perfetto_failed")
+            except subprocess.TimeoutExpired:
+                recorder.kill()
+                recorder.wait()
+                issues.append("perfetto_timeout")
     values = [int(ms) for ms in re.findall(r"\braster_ms=(\d+)\b", text)]
     identity = f"verified_sample={sample} fixture_sha256={row['sha256']} mode={mode}"
-    ok = code == 0 and identity in text and "OK (1 test)" in text and (
-        "phase=fast_scroll" in text if mode == "gesture" else len(values) == count)
-    return {"log": log.name, "exit_code": code, "timeout": code is None, "ok": ok,
+    phases = None
+    expected_runs = count
+    if mode == "startup":
+        rows = [{"outcome": "ok", "process_to_shelf_ms": int(ms)} for ms in re.findall(r"\bprocess_to_shelf_ms=(\d+)", text)]
+        if len(rows) != count or any(r["process_to_shelf_ms"] <= 0 for r in rows):
+            issues.append("startup_missing")
+    elif mode == "conversion":
+        rows = [{k: int(v) if v.lstrip("-").isdigit() else v for k, v in
+                 (pair.split("=", 1) for pair in line.split())}
+                for line in text.splitlines() if line.startswith("conversion=")]
+        expected = ["pdf_100", "pdf_1000", "pdf_10000"] if sample == "pages.pdf" else ["cancel", "text_pdf"]
+        expected_runs = len(expected)
+        if (identity not in text or "source_verified=true" not in text or
+                [row["conversion"] for row in rows] != expected or any(row.get("outcome") != "ok" for row in rows)):
+            issues.append("conversion_incomplete")
+        for r in rows:
+            name = r["conversion"]
+            if (not all(isinstance(r.get(key), int) for key in ("elapsed_ms", "output_bytes", "pss_count",
+                    "sampled_peak_pss_kb", "sampled_data_delta_bytes")) or r["elapsed_ms"] <= 0 or
+                    r["pss_count"] <= 0 or r["sampled_peak_pss_kb"] <= 0):
+                issues.append("missing_conversion_metrics:" + name)
+            if name == "cancel":
+                if not isinstance(r.get("cancel_us"), int) or r["cancel_us"] < 0 or r.get("output_bytes") != 0:
+                    issues.append("missing_cancel")
+            elif (not isinstance(r.get("pages"), int) or r["pages"] <= 0 or
+                  not isinstance(r.get("output_bytes"), int) or r["output_bytes"] <= 0):
+                issues.append("missing_conversion_output:" + name)
+            elif name.startswith("pdf_") and (name != f"pdf_{r['pages']}" or
+                                              r.get("passes") != 1 or r.get("visited") != r["pages"]):
+                issues.append("page_traversal:" + name)
+    else:
+        rows, missing = parse_runs(text, sample, mode, count, args.strict)
+        issues.extend(missing)
+        if identity not in text or len(values) != count:
+            issues.append("identity_or_pixels")
+        if mode == "gesture":
+            phases, missing = parse_gestures(text)
+            issues.extend(missing)
+            if f"landscape={str(args.landscape).lower()}" not in text.splitlines():
+                issues.append("missing_orientation")
+    if recorder:
+        data = trace.read_bytes()
+        if not data.startswith(b"\n") or not rows or any(
+                ("yg:" + str(row.get("open_id")) + ":click").encode() not in data for row in rows):
+            issues.append("perfetto_missing_open")
+    if code is None:
+        issues.append("timeout")
+    if (code != 0 or text.splitlines().count("OK (1 test)") != 1 or
+            "FAILURES!!!" in text or "runner=process_crashed" in text):
+        issues.append("runner_incomplete")
+    ok = not issues
+    imports = [int(ms) for ms in re.findall(r"^import_ms=(\d+)$", text, re.MULTILINE)]
+    first_open = values[0] if mode == "warm" and len(imports) == 1 and values else None
+    return {"log": log.name, "attempt": attempt, "exit_code": code, "timeout": code is None, "ok": ok,
+            "capture_ok": ok, "expected_runs": expected_runs, "gesture_phases": phases,
+            "issues": issues, "runs": rows, "trace": trace.name if recorder else None,
+            "import_ms": imports[0] if len(imports) == 1 else None, "first_open_ms": first_open,
             "elapsed_s": round(time.monotonic() - start, 3), "raster_ms": values}
 
 
@@ -156,6 +240,12 @@ def main():
     parser.add_argument("digest", type=str.lower)
     parser.add_argument("--test-digest", required=True, type=str.lower)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--emulator", help="isolated emulator-NNNN; never selects another device")
+    parser.add_argument("--trace", metavar="SECONDS", type=int, help="separate diagnostic Perfetto capture per attempt")
+    parser.add_argument("--strict", action="store_true", help="separate StrictMode diagnostic, API 28+")
+    parser.add_argument("--probe", choices=("legacy", "layout", "compare"), default="legacy")
+    parser.add_argument("--cold-groups", type=int, choices=(1, 3), default=1)
+    parser.add_argument("--landscape", action="store_true", help="temporarily rotate the reader for --gesture")
     parser.add_argument("--samples", nargs="+", choices=SAMPLES, default=["paper.pdf"])
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--modes", nargs="+", choices=tuple(COUNTS))
@@ -163,7 +253,19 @@ def main():
     args = parser.parse_args()
     if args.gesture:
         args.modes = ["gesture"]
-    if not re.fullmatch("[0-9a-f]{64}", args.digest):
+    if args.cold_groups != 1 and args.modes != ["cold"]:
+        parser.error("Run multiple cold groups separately")
+    if args.probe != "legacy" and any(s.endswith(".pdf") for s in args.samples):
+        parser.error("Layout probe is text-only")
+    if args.landscape and args.modes != ["gesture"]:
+        parser.error("--landscape is for --gesture only")
+    if args.emulator is not None:
+        if not re.fullmatch(r"emulator-\d+", args.emulator):
+            parser.error("--emulator requires an isolated emulator-NNNN")
+        TARGET[:] = ["-s", args.emulator]
+    if args.trace is not None and (not 5 <= args.trace <= 600 or "startup" in args.modes):
+        parser.error("Perfetto requires 5..600 seconds and a document-open mode")
+    if not all(re.fullmatch("[0-9a-f]{64}", s) for s in (args.digest, args.test_digest)):
         parser.error("digest must be a candidate APK SHA-256")
     if len(set(args.samples)) != len(args.samples) or len(set(args.modes)) != len(args.modes):
         parser.error("duplicate samples or modes")
@@ -171,9 +273,20 @@ def main():
         parser.error("gesture runs separately, only on paper.pdf")
     if "protected.pdf" in args.samples and "miss" in args.modes:
         parser.error("Protected documents never use a persistent rendering cache; run warm/cold separately")
+    if "interaction" in args.modes and any(s not in ("paper.pdf", "record.txt", "readme.md", "article.html")
+                                           for s in args.samples):
+        parser.error("interaction needs a known first hit on paper.pdf, record.txt, readme.md or article.html")
+    if "startup" in args.modes and (args.samples != ["paper.pdf"] or len(args.modes) != 1 or args.strict):
+        parser.error("startup runs separately after preparing a populated shelf")
+    if "conversion" in args.modes and (len(args.modes) != 1 or args.strict or args.trace or
+            any(s not in ("pages.pdf", "record.txt", "readme.md", "long.txt") for s in args.samples)):
+        parser.error("conversion runs separately on pages.pdf, long.txt, readme.md or record.txt")
 
     args.report.mkdir(parents=True, exist_ok=False)
-    summary = {"samples": args.samples, "modes": args.modes, "groups": [], "complete": False}
+    summary = {"samples": args.samples, "modes": args.modes, "groups": [], "complete": False,
+               "trace_seconds": args.trace, "strict": args.strict, "pss_period_ms": 200, "landscape": args.landscape,
+               "probe": args.probe, "cold_groups": args.cold_groups,
+               "diagnostic_only": bool(args.trace or args.strict or args.emulator or args.probe != "legacy")}
 
     def save():
         tmp = args.report / "summary.json.tmp"
@@ -182,39 +295,45 @@ def main():
 
     try:
         summary["device"] = device(args.digest)
+        api = int(summary["device"]["api"])
+        if (args.strict and api < 28) or (args.trace and api < 29):
+            parser.error("StrictMode listener needs API 28+, Perfetto needs API 29+")
         if summary["device"]["test_apk_sha256"] != args.test_digest:
             raise RuntimeError("Installed test APK does not match this batch")
         summary["fixtures"] = files = fixtures(args.samples)
         save()
-        stage(files)
+        if "startup" not in args.modes:
+            stage(files)
         for sample in args.samples:
-            for mode in args.modes:
-                group = {"sample": sample, "mode": mode, "attempts": [], "median_ms": None}
+            for batch, mode in enumerate(args.modes * args.cold_groups):
+                group = {"sample": sample, "mode": mode, "batch": batch, "attempts": [], "median_ms": None,
+                         "diagnostic_only": summary["diagnostic_only"]}
                 summary["groups"].append(group)
-                for index in range(5 if mode == "cold" else 1):
+                for index in range(5 if mode in ("cold", "startup") else 1):
                     if device(args.digest) != summary["device"]:
                         raise RuntimeError("Handset or instrumentation APK changed")
                     require_space(files[sample]["bytes"])
-                    attempt = measure(sample, files[sample], mode, index, args.report)
+                    attempt = measure(sample, files[sample], mode, index + (batch * 5 if args.cold_groups > 1 else 0), args)
                     group["attempts"].append(attempt)
-                    group["failed_attempts"] = sum(not a["ok"] for a in group["attempts"])
+                    summarize(group)
                     save()
-                    print(sample, mode, index, attempt, flush=True)
+                    print(sample, mode, index, {k: v for k, v in attempt.items() if k != "runs"}, flush=True)
                     if attempt["timeout"]:
                         raise RuntimeError("Timeout: check remote instrumentation before restarting")
-                if mode != "gesture" and group["failed_attempts"] == 0:
-                    times = [ms for attempt in group["attempts"] for ms in attempt["raster_ms"]]
-                    group["reopen_ms"] = times[1:] if mode == "warm" else times
-                    group["median_ms"] = statistics.median(group["reopen_ms"])
-                    print(sample, mode, "median_ms", group["median_ms"], flush=True)
+                if group["median_ms"] is not None:
+                    print(sample, mode, "median_ms", group["median_ms"], "timing_gate", group["timing_gate"], flush=True)
+                if "median_submit_to_pixels_ms" in group:
+                    print(sample, mode, "median_submit_to_pixels_ms", group["median_submit_to_pixels_ms"], flush=True)
                 save()
         summary["complete"] = True
     except (Exception, KeyboardInterrupt) as error:
-        summary["error"] = repr(error)
+        summary["error"] = type(error).__name__
         raise
     finally:
+        summary["capture_ok"] = summary["complete"] and all(g["capture_ok"] for g in summary["groups"])
+        summary["timing_exceeded"] = [g["sample"] for g in summary["groups"] if g.get("timing_gate") == "exceeded"]
         save()
-    return int(any(group["failed_attempts"] for group in summary["groups"]))
+    return int(not summary["capture_ok"] or bool(summary["timing_exceeded"]))
 
 
 if __name__ == "__main__":

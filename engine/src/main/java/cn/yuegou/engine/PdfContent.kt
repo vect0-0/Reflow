@@ -50,7 +50,9 @@ data class BookSearchResult(val hits: List<ContentSelection>, val hasText: Boole
 
 internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () -> Unit,
     progress: ((BookSearchResult, Int) -> Unit)? = null,
+    cache: PdfDiskCache.TextSegments? = null,
     extract: (P, Int) -> ContentPage): BookSearchResult {
+    val matcher = PdfQuery(query)
     val hits = mutableListOf<ContentSelection>()
     val snippets = mutableListOf<String>()
     var hasText = false
@@ -58,18 +60,32 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
     for ((index, page) in pages.withIndex()) {
         checkActive()
         try {
-            val parsed = extract(page, index + 1)
-            if (parsed.text.isNotBlank()) hasText = true
-            for (match in parsed.search(query, 100 - hits.size)) {
-                val text = parsed.text
-                var start = match.start
-                var end = match.end
-                repeat(16) {
-                    if (start > 0) start = text.offsetByCodePoints(start, -1)
-                    if (end < text.length) end = text.offsetByCodePoints(end, 1)
+            val number = index + 1
+            val known = cache?.get(number)
+            val parsed = if (known == null) extract(page,number).also { cache?.put(number,it.text) } else null
+            val text = known ?: requireNotNull(parsed).text
+            if (text.isNotBlank()) hasText = true
+            val ranges = matcher.find(text,100 - hits.size)
+            if (ranges.isNotEmpty()) {
+                checkActive()
+                val source = parsed ?: extract(page,number)
+                // Cached text is never authoritative for coordinates on a changed/corrupt page.
+                val confirmed = if (source.text == text) ranges else {
+                    cache?.put(number,source.text)
+                    matcher.find(source.text,100 - hits.size)
                 }
-                snippets += text.substring(start, end).replace('\n', ' ')
-                hits += match
+                for (range in confirmed) {
+                    val match = source.select(range.first,range.last+1) ?: continue
+                    val text = source.text
+                    var start = match.start
+                    var end = match.end
+                    repeat(16) {
+                        if (start > 0) start = text.offsetByCodePoints(start, -1)
+                        if (end < text.length) end = text.offsetByCodePoints(end, 1)
+                    }
+                    snippets += text.substring(start, end).replace('\n', ' ')
+                    hits += match
+                }
             }
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
@@ -77,7 +93,7 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
             failed++
         }
         checkActive()
-        if (progress != null && (index % 8 == 0 || hits.size == 100)) {
+        if (progress != null && (index % 8 == 0 || hits.size == 100 || hits.firstOrNull()?.page == index + 1)) {
             progress(BookSearchResult(hits.toList(), hasText, failed, snippets.toList()), index + 1)
         }
         if (hits.size == 100) break
@@ -87,7 +103,9 @@ internal fun <P> searchPages(pages: Iterable<P>, query: String, checkActive: () 
 
 internal data class Glyph(val start: Int, val end: Int, val rect: ContentRect,
     val band: ContentRect = rect, val vertical: Boolean = false)
-class ContentPage internal constructor(val page: Int, val text: String, internal val glyphs: List<Glyph>, val links: List<ContentLink>) {
+class ContentPage internal constructor(val page: Int, val text: String, glyphs: List<Glyph>,
+                                      val links: List<ContentLink>, resolve: (() -> List<Glyph>)? = null) {
+    internal val glyphs: List<Glyph> by lazy { resolve?.invoke() ?: glyphs }
     /** UTF-16 offsets, end exclusive. One rectangle per intersecting glyph, never across lines. */
     fun select(start: Int, end: Int): ContentSelection? {
         if (start !in 0 until end || end > text.length) return null
@@ -154,18 +172,28 @@ class ContentPage internal constructor(val page: Int, val text: String, internal
         } ?: return null
         return select(minOf(fixed.start, hit.start), maxOf(fixed.end, hit.end))
     }
-    fun search(query: String, limit: Int = 100): List<ContentSelection> = buildList {
-        // Ignore layout whitespace for CJK queries, preserving the source offsets for copying.
-        val compact = query.codePoints().anyMatch { Character.UnicodeScript.of(it) in cjk }
-        val indices = if (compact) text.indices.filterNot { text[it].isWhitespace() } else null
-        val hay = indices?.let { buildString { for (i in it) append(text[i]) } } ?: text
-        val needle = if (compact) query.filterNot(Char::isWhitespace) else query.trim()
-        if (needle.isBlank()) return@buildList
+    fun search(query: String, limit: Int = 100): List<ContentSelection> =
+        PdfQuery(query).find(text,limit).mapNotNull { select(it.first,it.last+1) }
+}
+
+/** One normalization per query. UTF-16 offsets still refer to the original (uncompacted) text. */
+private class PdfQuery(query: String) {
+    private val compact = query.codePoints().anyMatch { Character.UnicodeScript.of(it) in cjk }
+    private val needle = if (compact) query.filterNot(Char::isWhitespace) else query.trim()
+    fun find(text: String, limit: Int): List<IntRange> = buildList {
+        if (needle.isEmpty() || limit <= 0) return@buildList
+        val indices = if (compact) IntArray(text.length) else null
+        val hay = if (indices == null) text else buildString(text.length) {
+            for (i in text.indices) if (!text[i].isWhitespace()) {
+                indices[length] = i
+                append(text[i])
+            }
+        }
         var from = 0
         while (size < limit) {
             val i = hay.indexOf(needle,from,ignoreCase = true); if (i < 0) break
             from = i + needle.length
-            select(indices?.get(i) ?: i, indices?.get(from-1)?.plus(1) ?: from)?.let { add(it) }
+            add((indices?.get(i) ?: i)..(indices?.get(from-1) ?: (from-1)))
         }
     }
     private companion object { val cjk = setOf(Character.UnicodeScript.HAN, Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA, Character.UnicodeScript.HANGUL) }

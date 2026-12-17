@@ -43,20 +43,45 @@ import cn.yuegou.storage.*
 import kotlinx.coroutines.*
 
 @Composable
-internal fun Reader(book: Book, library: Library, password: CharArray?, registerLeaveGuard: (((() -> Unit) -> Unit)?) -> Unit = {}, reference: PersonalNote? = null, prepared: PreparedPdf? = null, back: () -> Unit) {
+internal fun Reader(book: Book, library: Library, password: CharArray?, registerLeaveGuard: (((() -> Unit) -> Unit)?) -> Unit = {}, reference: PersonalNote? = null, prepared: PreparedPdf? = null, protectedSession: ProtectedPdfSession? = null, back: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val state = viewModel(key = book.id) { PdfReadingState(library, book, reference, prepared) }
+    if (book.encrypted) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val activity = androidx.activity.compose.LocalActivity.current
+        var locked by remember(protectedSession) { mutableStateOf(false) }
+        DisposableEffect(activity) {
+            val window = activity?.window
+            val flag = WindowManager.LayoutParams.FLAG_SECURE
+            val added = window != null && window.attributes.flags and flag == 0
+            if (added) window?.addFlags(flag)
+            onDispose { if (added) window?.clearFlags(flag) }
+        }
+        DisposableEffect(lifecycle, protectedSession) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP && activity?.isChangingConfigurations != true && !locked) {
+                    locked = true
+                    protectedSession?.close()
+                    password?.fill('\u0000')
+                    state.viewModelScope.launch { state.flush(); back() }
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
+        if (locked) return
+    }
     LaunchedEffect(state) { state.open(context) }
     val work = state.workspace
     val error = state.error
-    if (work != null) WorkingReader(state, work, library, password, registerLeaveGuard, back)
+    if (work != null) WorkingReader(state, work, library, password, protectedSession, registerLeaveGuard, back)
     else if(error!=null) AlertDialog(onDismissRequest=back,text={Text(error.orEmpty())},confirmButton={TextButton(onClick=back){Text("返回书架")}})
     else CircularProgressIndicator()
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: Library, password: CharArray?, registerLeaveGuard: (LeaveGuard?) -> Unit, back: () -> Unit) {
+private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: Library, password: CharArray?, protectedSession: ProtectedPdfSession?, registerLeaveGuard: (LeaveGuard?) -> Unit, back: () -> Unit) {
     val book = work.source.copy(pages=work.pages, revision=work.saved.revision, digest=work.saved.digest.ifEmpty { work.source.digest })
     val ctx = LocalContext.current
     val leaveCancelled = LocalLeaveCancelled.current
@@ -71,7 +96,14 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
         PdfDiskCache.forReading(ctx.cacheDir, book.id, book.revision, book.digest,
             book.encrypted, work.preview != null || book.readOnlyOriginal)
     }
-    val session = remember(file,password) { PdfContentSession(ctx,file,password?.concatToString().orEmpty(),disk) }
+    val session = remember(file, protectedSession) {
+        if (book.encrypted) {
+            val owner = requireNotNull(protectedSession)
+            PdfContentSession(ctx, file, protected = ProtectedContent(
+                { owner.canExtract(book.id) }, { library.openReader(book, file, protectedSession = owner) }
+            ))
+        } else PdfContentSession(ctx, file, cache = disk)
+    }
     DisposableEffect(session) { onDispose { session.close() } }
     val marks = remember(ctx) { ReadingMarks(ctx) }
     var workshopLeave by remember { mutableStateOf<LeaveGuard?>(null) }
@@ -108,13 +140,13 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { status = "无法读取本书高亮" }
     }
+    val personalByPage = remember(personal) { personal.groupBy { it.page } }
     val personalMarks by produceState(emptyList<PdfMark>(), personal, page, session, permissions) {
         value = emptyList()
         if (permissions?.extract == true && personal.isNotEmpty() && !book.encrypted && work.preview == null) {
-            val pages = personal.filter { (it.page ?: 0) in (page - 1)..(page + 2) }.groupBy { it.page }
             value = buildList {
-                for ((index, notes) in pages) {
-                    if (index == null) continue
+                for (index in (page - 1)..(page + 2)) {
+                    val notes = personalByPage[index] ?: continue
                     val content = try { session.page(index) }
                         catch (cancel: CancellationException) { throw cancel }
                         catch (_: Exception) { continue }
@@ -125,7 +157,9 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
             }
         }
     }
-    val annotations = if (!book.encrypted || permissions?.extract == true) work.visible() else emptyList()
+    val visible by remember(work) { derivedStateOf { work.visible() } }
+    val annotations = if (!book.encrypted || permissions?.extract == true) visible else emptyList()
+    val ink = remember(annotations) { annotations.filter { it.kind == "ink" } }
     var searchHits by state.searchHits
     var searchIndex by state.searchIndex
     val dirty = work.dirty
@@ -244,11 +278,15 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
     }
     LaunchedEffect(book.id,revision,work.saved) { try { bookmarks = if (book.readOnlyOriginal) emptyList() else marks.bookmarks(book.id) } catch(e: CancellationException){throw e} catch(_:Exception){ status = "无法读取书签" } }
     // Keep PDFBox off the first-render path. Permissions still gate selection and editing.
-    LaunchedEffect(session, firstPaint || book.encrypted) {
-        if (!firstPaint && !book.encrypted) return@LaunchedEffect
+    LaunchedEffect(session, firstPaint) {
+        if (!firstPaint) return@LaunchedEffect
         try {
             val policy=session.permissions()
             permissions=if (book.readOnlyOriginal) policy.copy(annotate=false) else policy
+            if (book.encrypted) {
+                work.loaded(session.protectedMarks())
+                return@LaunchedEffect
+            }
             val tmp = work.newPaper()
             val (readMarks,displayFile) = withContext(Dispatchers.IO) {
                 val job = currentCoroutineContext()
@@ -258,14 +296,17 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
             work.loaded(readMarks); paper=displayFile
         } catch(e:CancellationException){throw e} catch(e:Exception){paper=file;status="无法读取批注：${e.localizedMessage}"}
     }
-    val overlay = annotations.filter { it.kind=="highlight" || it.kind=="discussion" }.flatMap { a -> a.rects.mapNotNull { r ->
+    val overlay = remember(annotations) { annotations.filter { it.kind=="highlight" || it.kind=="discussion" }.flatMap { a -> a.rects.mapNotNull { r ->
         if(r.right<=r.left || r.bottom<=r.top) null else PdfMark(a.page,PdfRegion(r.left,r.top,r.right,r.bottom),if(a.kind=="discussion") 0xff405a86.toInt() else InkColors.overlay(a.color,false), underline=a.kind=="discussion")
-    } } + preview?.let { s -> s.rects.map { PdfMark(s.page,PdfRegion(it.left,it.top,it.right,it.bottom),0x6637B5FF) } }.orEmpty()
+    } } }
     val focusId = located?.id
-    val focusMark = annotations.find { it.id==focusId }
-    val focusBands = focusMark?.takeUnless { it.kind=="note" }?.let { m -> m.rects.mapNotNull { r ->
-        if (r.right>r.left && r.bottom>r.top) PdfMark(m.page,PdfRegion(r.left,r.top,r.right,r.bottom),0x6637B5FF) else null
-    } }.orEmpty()
+    val displayMarks = remember(annotations, preview, focusId, personalMarks) {
+        val focusMark = focusId?.let { id -> annotations.find { it.id == id } }
+        val focusBands = focusMark?.takeUnless { it.kind == "note" }?.let { m -> m.rects.mapNotNull { r ->
+            if (r.right>r.left && r.bottom>r.top) PdfMark(m.page,PdfRegion(r.left,r.top,r.right,r.bottom),0x6637B5FF) else null
+        } }.orEmpty()
+        overlay + preview?.let { s -> s.rects.map { PdfMark(s.page,PdfRegion(it.left,it.top,it.right,it.bottom),0x6637B5FF) } }.orEmpty() + focusBands + personalMarks
+    }
     fun resolve(content: ContentPage, s: ContentSelection?, snap: Boolean, tapped: NativeMark? = null) {
         val hits = if(s==null) emptyList() else annotations.filter { m -> m.kind=="highlight" && m.page==s.page && m.rects.any { r -> s.rects.any { g -> r.contains((g.left+g.right)/2,(g.top+g.bottom)/2) } } }
         val mark = tapped ?: hits.singleOrNull()
@@ -381,15 +422,19 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
         else -> requestLeave(back)
     } }
     val window = (ctx as? Activity)?.window
-    DisposableEffect(window,book.encrypted) {
-        val flag = WindowManager.LayoutParams.FLAG_SECURE; val added = window != null && book.encrypted && window.attributes.flags and flag == 0
-        if(added) window?.addFlags(flag)
-        onDispose { if(added) window?.clearFlags(flag); window?.let { WindowCompat.getInsetsController(it,it.decorView).show(WindowInsetsCompat.Type.systemBars()) } }
+    DisposableEffect(window) {
+        onDispose { window?.let { WindowCompat.getInsetsController(it,it.decorView).show(WindowInsetsCompat.Type.systemBars()) } }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, state) {
+    DisposableEffect(lifecycle, state, session) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) state.viewModelScope.launch { state.flush() }
+            if (book.encrypted && event == Lifecycle.Event.ON_STOP && (ctx as? Activity)?.isChangingConfigurations != true) {
+                // Composition may be suspended while stopped. Revoke the visible renderer immediately.
+                pdf?.visibility = android.view.View.INVISIBLE
+                pdf?.dispose()
+                session.close()
+            }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
@@ -416,7 +461,7 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
     val density = LocalDensity.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
-        val nav: @Composable () -> Unit = { ReaderPages(book,file,library,page,work.previous.mapIndexedNotNull { index, old -> (index+1).takeIf { old in bookmarks || index+1 in work.stagedBookmarks } },password,session,{ tool="page" },ui::close,{ jump(it); ui.picked(wide) },{
+        val nav: @Composable () -> Unit = { ReaderPages(book,file,library,page,work.previous.mapIndexedNotNull { index, old -> (index+1).takeIf { old in bookmarks || index+1 in work.stagedBookmarks } },protectedSession,session,{ tool="page" },ui::close,{ jump(it); ui.picked(wide) },{
             val current = work.previous.getOrNull(page-1)
             if (book.readOnlyOriginal) status="当前仅可阅读原件" else if(current==null) work.toggleStagedBookmark(page) else scope.launch { try { marks.setBookmark(book.id,current,current !in bookmarks); revision++ } catch(e:CancellationException){throw e} catch(_:Exception){status="书签保存失败"} }
         }, { url = it }) }
@@ -424,7 +469,7 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
             paper?.takeUnless { saving && work.preview == null && state.viewport == null }?.let { displayFile -> key(displayFile) { AndroidView(factory={ context -> PdfView(context).also { v ->
                 pdf=v
                 val opener: (() -> ParcelFileDescriptor)? =
-                    if (displayFile == work.saved.file && !book.readOnlyOriginal) ({ library.openReader(book, file, password) })
+                    if (displayFile == work.saved.file && !book.readOnlyOriginal) ({ library.openReader(book, file, password, protectedSession) })
                     else null
                 v.setCrop(crop)
                 state.painted = false
@@ -441,7 +486,7 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
                 v.open(displayFile, page, opener, if (displayFile == file) disk else null, book.pages) { p -> page = p }
                 state.viewport?.let(v::restoreViewport)
             } },modifier=Modifier.fillMaxSize().onSizeChanged {viewportSize=it}.semantics { contentDescription="PDF 原页，点按显示阅读工具，长按选择文字" },onRelease={ if (pdf === it && work.file == file) it.captureViewport()?.let { anchor -> state.viewport = anchor }; it.dispose() },update={ v ->
-                appearance.applyTo(v); v.setCrop(crop); v.setMarks(overlay+focusBands+personalMarks); v.setInk(annotations.filter { it.kind=="ink" }); v.setSelection(parsed,selected)
+                appearance.applyTo(v); v.setCrop(crop); v.setMarks(displayMarks); v.setInk(ink); v.setSelection(parsed,selected)
                 v.onPageTap={p,x,y->interact(p,x,y,false)};v.onPageLongPress={p,x,y->interact(p,x,y,true)}
                 v.onSelectionChanged={ raw -> if(draft==null && !saving) { dragging=true;parsed?.let {resolve(it,raw,false)} } else v.setSelection(parsed,selected) }
                 v.setOnTouchListener { _,event ->

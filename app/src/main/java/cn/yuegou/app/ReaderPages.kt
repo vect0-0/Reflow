@@ -17,11 +17,12 @@ import androidx.compose.ui.unit.dp
 import cn.yuegou.engine.*
 import cn.yuegou.storage.Book
 import cn.yuegou.storage.Library
+import cn.yuegou.storage.ProtectedPdfSession
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 
 @Composable
-internal fun ReaderPages(book: Book, file: java.io.File, library: Library, page: Int, bookmarks: List<Int>, password: CharArray?, session: PdfContentSession, askPage: () -> Unit, close: () -> Unit, jump: (Int) -> Unit, toggle: () -> Unit, web: (String) -> Unit) {
+internal fun ReaderPages(book: Book, file: java.io.File, library: Library, page: Int, bookmarks: List<Int>, protectedSession: ProtectedPdfSession?, session: PdfContentSession, askPage: () -> Unit, close: () -> Unit, jump: (Int) -> Unit, toggle: () -> Unit, web: (String) -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     Column(Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -34,7 +35,10 @@ internal fun ReaderPages(book: Book, file: java.io.File, library: Library, page:
             0 -> {
                 val state = rememberLazyListState(initialFirstVisibleItemIndex = (page - 1).coerceAtLeast(0))
                 LaunchedEffect(page) { state.scrollToItem((page - 1).coerceAtLeast(0)) }
-                val loader = remember(file) { PdfThumbnailLoader(file, book.pages, openFd = { file -> if (book.encrypted) library.openReader(file,password) else ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY) }) }
+                val loader = remember(file, protectedSession) { PdfThumbnailLoader(file, book.pages, openFd = { file ->
+                    if (book.encrypted) library.openReader(book, file, protectedSession = checkNotNull(protectedSession))
+                    else ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                }) }
                 val thumbnails = remember(loader) { mutableStateMapOf<Int, Bitmap?>() }
                 DisposableEffect(loader) { onDispose { loader.close() } }
                 LaunchedEffect(loader) {

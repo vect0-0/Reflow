@@ -8,12 +8,45 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import android.os.ParcelFileDescriptor.AutoCloseInputStream
+import java.io.IOException
 import org.junit.Test
 import java.io.File
 
 class PasswordBoundaryTest {
     private val limit = 16 * 1024 * 1024
     private val ctx get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun independentReadersAreBoundToOneAuthorization() {
+        PDFBoxResourceLoader.init(ctx)
+        val file = File.createTempFile("session-", ".pdf", ctx.cacheDir)
+        try {
+            PDDocument().use { doc ->
+                doc.addPage(PDPage())
+                doc.protect(StandardProtectionPolicy("owner", "reader", AccessPermission()))
+                doc.save(file)
+            }
+            val session = ProtectedPdfSession()
+            session.use {
+                val (validation, encrypted) = PasswordReader.open(ctx, file, "reader".toCharArray(), session, "one")
+                check(encrypted)
+                validation.use { fd -> PdfRenderer(fd).use { renderer -> assertEquals(1, renderer.pageCount) } }
+                assertThrows(IOException::class.java) { session.reader(ctx, "other") }
+                AutoCloseInputStream(session.reader(ctx, "one")).use { a ->
+                    AutoCloseInputStream(session.reader(ctx, "one")).use { b ->
+                        assertEquals('%'.code, a.read())
+                        assertEquals('%'.code, b.read())
+                        assertEquals('P'.code, a.read())
+                        assertEquals('P'.code, b.read())
+                    }
+                }
+                session.reader(ctx, "one").use { fd -> PdfRenderer(fd).use { renderer -> assertEquals(1, renderer.pageCount) } }
+            }
+            assertThrows(IOException::class.java) { session.reader(ctx, "one") }
+            assertThrows(IOException::class.java) { PasswordReader.open(ctx, file, "reader".toCharArray(), session, "one") }
+        } finally { file.delete() }
+    }
 
     @Test fun encryptedOriginalOpensBeyondPrevious16MiBLimit() {
         PDFBoxResourceLoader.init(ctx)

@@ -45,7 +45,7 @@ internal class HandsetCorpus(
         require(file.isFile && file.length() == args.getString("fixtureBytes")?.toLong())
         val existing = library.list().filter { it.name == title || it.id == digest }
         var book = if (existing.isNotEmpty()) existing.single() else {
-            check(mode == "warm") { "Import the verified sample in the warm group first" }
+            check(mode == "warm" || mode == "conversion") { "Import the verified sample in the warm group first" }
             val start = SystemClock.elapsedRealtime()
             val saved = if (sample == "article.html") publishArticle() else runBlocking {
                 val key = if (sample == "protected.pdf") "test21".toCharArray() else null
@@ -76,6 +76,10 @@ internal class HandsetCorpus(
                 check(src.length() > 0 && File(assets,"$n.img").length() == src.length())
             }
         } else check(book.id == digest && book.digest == digest)
+        if (mode == "conversion") {
+            log("verified_sample=$sample fixture_sha256=$digest mode=$mode")
+            return book
+        }
         if (sample in pages) {
             check(book.pages == pages.getValue(sample) && book.encrypted == (sample == "protected.pdf"))
             if (book.page != 1 || library.pdfPosition(book)?.let { it.zoom != 1f || it.left != 0f } == true)

@@ -5,7 +5,6 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,25 +12,24 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.*
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.yuegou.engine.InlineMark
 import cn.yuegou.engine.ReadLine
+import cn.yuegou.engine.ReaderMemory
+import cn.yuegou.engine.ReaderPerf
 import cn.yuegou.engine.TextDocument
 import cn.yuegou.engine.TextLocation
 import cn.yuegou.storage.BookFormat
@@ -177,10 +175,7 @@ internal fun TableRow(s: ReadingText, block: TextBlock, text: AnnotatedString, s
             val range = TextRange(selection.min.coerceIn(start,end)-start,selection.max.coerceIn(start,end)-start)
             val cellText = text.subSequence(start,end)
             val modifier = Modifier.width(148.dp).border(1.dp,MaterialTheme.colorScheme.outlineVariant).padding(8.dp)
-            if (!s.selectionReady && range.collapsed) BasicText(cellText,modifier,style)
-            else BasicTextField(value=TextFieldValue(cellText,range),readOnly=true,
-                onValueChange={ select(start+it.selection.min,start+it.selection.max) },textStyle=style,
-                modifier=modifier)
+            SelectableLine(cellText,modifier,style,range,{ from,to -> select(start+from,start+to) })
         }
     }
 }
@@ -196,99 +191,145 @@ private val allowedCommands = """
     vec bar overline underline hat tilde dot ddot begin end cdots ldots dots quad qquad big Big displaystyle
 """.trim().split(Regex("""\s+""")).toSet()
 
+private val mathWorker = Dispatchers.Default.limitedParallelism(1)
+private val imageWorkers = Dispatchers.IO.limitedParallelism(2)
+
+internal data class FormulaKey(val source: String, val px: Float, val width: Int, val style: TextStyle)
+internal fun formulaFits(width: Int, height: Int, remaining: Int) =
+    width in 1..4096 && height in 1..2048 && width * height * 4 <= remaining
+
+internal class FormulaCache : android.util.LruCache<FormulaKey,android.graphics.Bitmap>(ReaderMemory.FORMULA_BYTES) {
+    override fun sizeOf(key: FormulaKey, value: android.graphics.Bitmap): Int {
+        TextPages.observer?.bitmap(value)
+        return value.allocationByteCount + key.source.length * 2 + 128
+    }
+
+    fun render(key: FormulaKey, remaining: Int): android.graphics.Bitmap? {
+        get(key)?.let { return it.takeIf { bmp -> bmp.allocationByteCount <= remaining } }
+        val formula = key.source
+        if (formula.isBlank() || formula.length > 1024 || formula.count { it == '{' } > 64 ||
+            '\u0000' in formula || texCommand.findAll(formula).any { it.value.drop(1) !in allowedCommands }) return null
+        return try {
+            val drawable = JLatexMathDrawable.builder(formula).textSize(key.px).color(key.style.color.toArgb()).build()
+            val w = drawable.intrinsicWidth
+            val h = drawable.intrinsicHeight
+            if (!formulaFits(w,h,remaining)) return null
+            android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888).also {
+                drawable.setBounds(0,0,w,h)
+                drawable.draw(android.graphics.Canvas(it))
+                put(key,it)
+            }
+        } catch (_: Exception) { null }
+        catch (_: StackOverflowError) { null }
+        catch (_: OutOfMemoryError) { evictAll(); null }
+    }
+}
+
 @Composable
-internal fun FormulaLine(s: ReadingText, page: Int, styled: AnnotatedString, line: ReadLine, style: TextStyle): Boolean {
-    val group = s.source[page].group
+internal fun FormulaLine(s: ReadingText, page: Int, styled: AnnotatedString, model: ParagraphModel, style: TextStyle): Boolean {
+    val line = model.line
+    val group = model.block.group
     val id = if (group > 0) group else page
     if (s.rawFormula == id) return false
-    val body = remember(id) {
-        if (group == 0) line.text else buildString {
-            for (p in group..minOf(s.source.size,group+64)) {
-                val block = s.source[p]
-                if (block.group != group || length > 1024) break
-                if (p != group) append(' ')
-                append(block.text)
-            }
-        }.trim()
-    }
+    val body = model.mathGroup ?: line.text
     if (group > 0 && (body.length < 5 || !body.endsWith("$$") || line.text.isEmpty())) return false
     val spans = if (group > 0) listOf(InlineMark(0,line.text.length,InlineMark.Kind.MATH))
         else line.marks.filter { it.kind == InlineMark.Kind.MATH }
     val density = LocalDensity.current
     val px = with(density) { style.fontSize.toPx() }
-    val drawables = remember(line.text,style) {
-        spans.map { mark ->
-            val formula = (if (group > 0) body else line.text.substring(mark.start,mark.end)).trim().trim('$')
-            if (formula.isBlank() || formula.length > 1024 ||
-                formula.count { it == '{' } > 64 || '\u0000' in formula ||
-                texCommand.findAll(formula).any { it.value.drop(1) !in allowedCommands }) null
-            else try {
-                JLatexMathDrawable.builder(formula).textSize(px).color(style.color.toArgb()).build()
-                    .takeIf { it.intrinsicWidth in 1..4096 && it.intrinsicHeight in 1..2048 }
-            } catch (_: Exception) { null }
-            catch (_: StackOverflowError) { null }
+    val width = LocalConfiguration.current.screenWidthDp
+    val drawables by key(model,style,px,width) {
+        produceState<List<android.graphics.Bitmap?>?>(null) {
+            value = withContext(mathWorker) {
+                var remaining = ReaderMemory.FORMULA_BYTES
+                spans.map { mark ->
+                    ensureActive()
+                    val formula = (if (group > 0) body else line.text.substring(mark.start,mark.end)).trim().trim('$')
+                    val bitmap = s.pages.formulas.render(FormulaKey(formula,px,width,style),remaining)
+                        ?: return@withContext null
+                    remaining -= bitmap.allocationByteCount
+                    bitmap
+                }
+            }
         }
     }
-    if (drawables.any { it == null }) return false
+    val images = drawables ?: return false
+    if (images.any { it == null }) return false
     if (group > 0 && page != group) return true
     val inline = mutableMapOf<String,InlineTextContent>()
     val result = buildAnnotatedString {
         var start = 0
         for ((i,span) in spans.withIndex()) {
-            val drawable = requireNotNull(drawables[i])
+            val drawable = requireNotNull(images[i])
             append(styled.subSequence(start,span.start))
             val id = i.toString()
             appendInlineContent(id,line.text.substring(span.start,span.end))
             val placeholder = with(density) {
-                Placeholder(drawable.intrinsicWidth.toSp(),drawable.intrinsicHeight.toSp(),PlaceholderVerticalAlign.TextCenter)
+                Placeholder(drawable.width.toSp(),drawable.height.toSp(),PlaceholderVerticalAlign.TextCenter)
             }
             inline[id] = InlineTextContent(placeholder) {
-                Canvas(Modifier.fillMaxSize()) {
-                    drawable.setBounds(0,0,drawable.intrinsicWidth,drawable.intrinsicHeight)
-                    drawable.draw(drawContext.canvas.nativeCanvas)
-                }
+                Image(drawable.asImageBitmap(),null,Modifier.fillMaxSize())
             }
             start = span.end
         }
         append(styled.subSequence(start,styled.length))
     }
     Text(result,Modifier.then(if (group > 0) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
-        .clickable(onClickLabel="查看公式源码") { s.rawFormula = id },style=style,inlineContent=inline)
+        .clickable(onClickLabel="查看公式源码") { s.rawFormula = id },style=style,inlineContent=inline,
+        onTextLayout = { ReaderPerf.mark("layout") })
     return true
 }
 
-private fun readBitmap(file: File): android.graphics.Bitmap? {
+private fun readBitmap(file: File, target: Int): android.graphics.Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path,bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     val opts = BitmapFactory.Options().apply {
-        while (maxOf(bounds.outWidth,bounds.outHeight) / inSampleSize.coerceAtLeast(1) > 1280)
-            inSampleSize = 2 * inSampleSize.coerceAtLeast(1)
+        inSampleSize = 1
+        while (maxOf(bounds.outWidth,bounds.outHeight)/inSampleSize > target ||
+            (bounds.outWidth.toLong() / inSampleSize) * (bounds.outHeight / inSampleSize) > 2_000_000)
+            inSampleSize *= 2
     }
     return BitmapFactory.decodeFile(file.path,opts)
 }
 
 @Composable
-internal fun TextPicture(s: ReadingText, url: String, alt: String) {
+internal fun TextPicture(s: ReadingText, url: String, alt: String, local: LocalPicture?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var revision by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
-    val local = s.book.format == BookFormat.WEB && url.matches(Regex("assets/[a-zA-Z0-9_.-]+")) && !url.contains("..")
-    val path = remember(url) {
-        if (local) File(s.library.file(s.book).parentFile,url)
-        else {
+    val resolved by produceState<File?>(local?.file,url) {
+        if (local == null) value = withContext(Dispatchers.IO) {
             val key = MessageDigest.getInstance("SHA-256").digest((s.book.id + ":" + s.book.revision + ":" + s.book.digest + ":" + url).toByteArray())
             File(context.cacheDir,"text-images/" + key.joinToString("") { "%02x".format(it) })
         }
     }
-    val bitmap by produceState<android.graphics.Bitmap?>(null,revision,path) {
-        value = withContext(Dispatchers.IO) { if (path.isFile) readBitmap(path) else null }
+    val path = resolved ?: return
+    val width = (LocalConfiguration.current.screenWidthDp - 32).coerceAtLeast(1)
+    val height = if (local != null && local.width > 0 && local.height > 0)
+        (width.toFloat() * local.height / local.width).coerceIn(1f,500f).dp else null
+    val target = with(LocalDensity.current) { maxOf(width.dp,height ?: 500.dp).roundToPx().coerceAtLeast(1) }
+    val cache = s.pages.images
+    var complete by remember(revision,path,target) { mutableStateOf(false) }
+    val bitmap by key(revision,path,target) {
+        produceState(cache.get(path to target)) {
+            if (value == null) value = withContext(imageWorkers) {
+                try {
+                    if (!path.isFile) null else readBitmap(path,target)?.also { cache.put(path to target,it) }
+                } catch (_: OutOfMemoryError) { cache.evictAll(); null }
+            }
+            complete = true
+        }
     }
-    bitmap?.let {
-        Image(it.asImageBitmap(),alt,Modifier.fillMaxWidth().heightIn(max=500.dp))
+    if (local != null || bitmap != null) {
+        val modifier = Modifier.fillMaxWidth().then(if (height != null) Modifier.height(height) else Modifier.heightIn(max=500.dp))
+        bitmap?.let { Image(it.asImageBitmap(),alt,modifier) } ?: if (complete) {
+            Text(if (alt.isBlank()) "离线图片不可用" else "离线图片不可用：$alt", modifier,
+                maxLines=2,overflow=TextOverflow.Ellipsis)
+        } else Spacer(modifier)
         return
     }
-    if (local) return
     val remote = url.startsWith("https://",true) || url.startsWith("http://",true)
     fun load(write: suspend () -> Unit) {
         scope.launch {
@@ -328,7 +369,9 @@ internal fun TextPicture(s: ReadingText, url: String, alt: String) {
                         }
                     }
                 }
-                requireNotNull(readBitmap(part)) { "图片无法显示" }.recycle()
+                withContext(imageWorkers) {
+                    requireNotNull(readBitmap(part,target)) { "图片无法显示" }.recycle()
+                }
                 Files.move(part.toPath(),path.toPath(),StandardCopyOption.REPLACE_EXISTING)
             } finally { part.delete() }
         }

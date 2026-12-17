@@ -54,6 +54,9 @@ object PdfAnnotations {
         Catalog(doc).marks.values.toList()
     }
 
+    internal fun protectedMarks(doc: PDDocument, check: () -> Unit): List<NativeMark> =
+        Catalog(doc, check).visibleMarks()
+
     /** Keep the extraction file separate from the display-only paper. PdfRenderer releases
      * disagree about annot rendering. Draw managed marks once in the UI and bake widget
      * appearances only into disposable paper. Never write decrypted paper to the cache. */

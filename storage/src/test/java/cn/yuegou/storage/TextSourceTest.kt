@@ -12,6 +12,92 @@ import org.junit.Test
 class TextSourceTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun batchedDecodingPreservesSplitOffsetsMarkdownAndStrictErrors() {
+        for (name in listOf("UTF-8","GB18030","UTF-16LE","UTF-16BE")) {
+            val utf16 = name.startsWith("UTF-16")
+            val bom = if (utf16) "\uFEFF" else ""
+            val charset = charset(name)
+            val line = "语𠀀".repeat(3_000)
+            val content = "# 题\r\n" + "\n".repeat(if (utf16) 8100 else 16300) +
+                "  ~~~~\r\n$line\n### 原样\r~~~~\n|王|三|\n|:-|--:|\r\n|甲|乙|\n## 末"
+            val file = folder.newFile()
+            file.writeBytes((bom + content).toByteArray(charset))
+            TextIndex.open(file,name,folder.root,name,true).use { index ->
+                val end = index.size
+                assertEquals(listOf(1,end),index.headingPages().toList())
+                assertEquals(TextKind.TABLE,index[end - 1].kind)
+                assertEquals(TextKind.CODE,index[end - 5].kind)
+                val start = index[end - 5].group + 1
+                var offset = (bom + content.substringBefore(line)).toByteArray(charset).size.toLong()
+                val value = StringBuilder()
+                for (page in start until end - 5) {
+                    val block = index[page]
+                    assertEquals(offset,block.byteOffset)
+                    assertEquals(value.length,block.lineOffset)
+                    assertEquals(page < end - 6,block.continues)
+                    value.append(block.text)
+                    offset += block.text.toByteArray(charset).size
+                }
+                assertEquals(line,value.toString())
+            }
+            file.appendBytes(byteArrayOf(-1))
+            assertThrows(IOException::class.java) {
+                TextIndex.open(file,name,folder.root,"bad-$name",true).close()
+            }
+        }
+    }
+
+    @Test fun independentCursorAndWarmIndexStillDetectSameSizeCorruption() {
+        val file = folder.newFile()
+        file.writeText("原文🙂\n".repeat(10_000)+"末段")
+        fun open() = TextIndex.open(file,"UTF-8",folder.root,"digest",false)
+        open().use { assertEquals(false,it.cacheHit) }
+        open().use { reader ->
+            assertEquals(true,reader.cacheHit)
+            val first = reader[1]
+            reader.cursor().use { search ->
+                assertEquals("末段",search[search.size].text)
+                assertEquals("原文🙂",search[1].text)
+            }
+            assertEquals(true,first === reader[1])
+            val cached = File(folder.root,"text-index").listFiles()!!.single()
+            val time = cached.lastModified()
+            RandomAccessFile(cached,"rw").use { it.seek(64); it.writeByte(37) }
+            cached.setLastModified(time)
+            open().use { assertEquals(false,it.cacheHit) }
+            open().use { assertEquals(true,it.cacheHit) }
+            TextIndex.trimStructures()
+            assertEquals("末段",reader[reader.size].text)
+        }
+    }
+
+    @Test fun tenMegabyteLineRoundTripsWithMixedWidthCharacters() {
+        val file = folder.newFile()
+        val pattern = "文𠀀0123456789".toByteArray()
+        val target = 10_000_000
+        val expected = java.security.MessageDigest.getInstance("SHA-256")
+        java.security.DigestOutputStream(file.outputStream().buffered(),expected).use { stream ->
+            repeat(target / pattern.size) { stream.write(pattern) }
+            stream.write(ByteArray(target % pattern.size) { 65 })
+        }
+        val digest = expected.digest().toList()
+        repeat(2) { run ->
+            TextIndex.open(file,"UTF-8",folder.root,"long",false).use { reader ->
+                assertEquals(run == 1,reader.cacheHit)
+                val actual = java.security.MessageDigest.getInstance("SHA-256")
+                var offset = 0
+                for (page in 1..reader.size) {
+                    val block = reader[page]
+                    assertEquals(offset,block.lineOffset)
+                    assertEquals(page < reader.size,block.continues)
+                    offset += block.text.length
+                    actual.update(block.text.toByteArray())
+                }
+                assertEquals(digest,actual.digest().toList())
+            }
+        }
+    }
+
     @Test fun completeLargeInput() {
         val sample = kotlin.io.path.createTempFile().toFile()
         try {

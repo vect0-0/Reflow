@@ -1,5 +1,9 @@
 package cn.yuegou.app
 
+import cn.yuegou.engine.ReaderPerf
+import cn.yuegou.engine.ReaderMemory
+import cn.yuegou.storage.ProtectedPdfSession
+
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -44,6 +48,14 @@ internal fun Book.lookupNote(noteId: String, notes: List<PersonalNote>): Persona
     }
 
 class MainActivity : ComponentActivity() {
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= 10) {
+            ReaderMemory.trim()
+            cn.yuegou.storage.TextIndex.trimStructures()
+        }
+    }
+
     private val incoming by viewModels<Inbox>()
     private fun receive(intent: Intent?) = incoming.receive(intent)
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
@@ -52,7 +64,12 @@ class MainActivity : ComponentActivity() {
         val clear = android.graphics.Color.TRANSPARENT
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.light(clear, clear), navigationBarStyle = SystemBarStyle.light(clear, clear))
         if (savedInstanceState == null) receive(intent) else incoming.guarding = false
-        val library = Library(applicationContext)
+        val library = Library(applicationContext, object : cn.yuegou.storage.OpenProbe {
+            override fun start(stage: String) = ReaderPerf.start(stage)
+            override fun end(stage: String, start: Long) = ReaderPerf.end(stage, start)
+            override fun count(name: String) = ReaderPerf.count(name)
+            override fun total(name: String, value: Long) = ReaderPerf.total(name, value)
+        })
         setContent { Reflow(this, library, incoming) }
     }
 }
@@ -67,33 +84,86 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
         .collectAsState(emptyPreferences().readAppearance())
     val shelfSort by remember { ctx.settings.data.map { prefs -> ShelfSort.entries.find { it.name == prefs[sortKey] } ?: ShelfSort.RECENT } }.collectAsState(ShelfSort.RECENT)
     var topics by remember { mutableStateOf<List<Topic>>(emptyList()) }
-    var notes by remember { mutableStateOf<List<PersonalNote>>(emptyList()) }
+    var notes by remember { mutableStateOf<Map<String,List<PersonalNote>>?>(null) }
+    var notesEpoch by remember { mutableLongStateOf(0L) }
     val decor by remember { ctx.settings.data.map { it.libraryStyle() } }.collectAsState(LibraryStyle())
     var books by remember { mutableStateOf<List<Book>>(emptyList()) }
     var favoriteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var readError by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     var loaded by remember { mutableStateOf(false) }
-    var secret by remember { mutableStateOf<CharArray?>(null) }
+    var protectedSession by remember { mutableStateOf<ProtectedPdfSession?>(null) }
+    val authorization = remember { java.util.concurrent.atomic.AtomicLong() }
+    DisposableEffect(Unit) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP && !activity.isChangingConfigurations) {
+                authorization.incrementAndGet()
+                protectedSession?.close()
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose {
+            authorization.incrementAndGet()
+            activity.lifecycle.removeObserver(observer)
+            protectedSession?.close()
+        }
+    }
+    fun clearSession() {
+        protectedSession?.close()
+        protectedSession = null
+    }
     var prepared by remember { mutableStateOf<PreparedPdf?>(null) }
     var active by remember { mutableStateOf<Book?>(null) }
+    val changedReaders = remember { linkedSetOf<String>() }
     var task by remember { mutableStateOf<Job?>(null) }
     var taskTitle by remember { mutableStateOf("正在处理文档") }
     var error by remember { mutableStateOf<String?>(null) }
 
     suspend fun refreshBooks() {
-        val snapshot = withContext(Dispatchers.IO) { Triple(library.list(),library.topics(),library.notes()) }
-        favoriteIds = withContext(Dispatchers.IO) { library.favoriteIds() }
+        val refreshNotes = notes != null
+        val snapshot = withContext(Dispatchers.IO) { Triple(library.list(),library.topics(),library.favoriteIds()) }
+        val updated = if (!refreshNotes) null else withContext(Dispatchers.IO) {
+            library.notes().groupBy { it.bookId }
+        }
+        favoriteIds = snapshot.third
         books = snapshot.first
         topics = snapshot.second
-        notes = snapshot.third
+        notesEpoch++
+        notes = updated
         readError = null
         loaded = true
     }
+    suspend fun refreshReader(id: String) {
+        val cached = notes
+        val (row, changed) = withContext(Dispatchers.IO) {
+            library.find(id) to cached?.let { library.notes(id) }
+        }
+        val previous = books.indexOfFirst { it.id == id }
+        if (row == null || previous < 0) return refreshBooks()
+        val old = books[previous]
+        if (row != old) {
+            books = books.toMutableList().apply {
+                removeAt(previous)
+                if (row.opened == old.opened) add(previous, row)
+                else add(indexOfFirst { it.opened < row.opened }.let { if (it < 0) size else it }, row)
+            }
+        }
+        notesEpoch++
+        if (cached == null || cached !== notes) notes = null
+        else if (changed != cached[id].orEmpty()) notes = cached + (id to changed.orEmpty())
+        ReaderPerf.mark("shelf_refreshed")
+    }
     LaunchedEffect(entry?.destination?.route,retry) {
-        if (entry?.destination?.route == "shelf") { active = null; prepared = null; secret = null }
-        if (!loaded || entry?.destination?.route == "shelf") {
-            try { refreshBooks() }
+        if (entry == null) return@LaunchedEffect
+        val shelf = entry?.destination?.route == "shelf"
+        if (shelf) { active = null; prepared = null; clearSession() }
+        if (!loaded || shelf) {
+            try {
+                val pending = changedReaders.toList()
+                if (!loaded || pending.isEmpty()) refreshBooks()
+                else pending.forEach { refreshReader(it) }
+                if (shelf) changedReaders.removeAll(pending.toSet())
+            }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 loaded = false
@@ -117,28 +187,45 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
     }
     var pendingPassword by remember { mutableStateOf<Pair<Uri?,String?>?>(null) }
     var badPassword by remember { mutableStateOf(false) }
-    DisposableEffect(secret) { val value = secret; onDispose { value?.fill('\u0000') } }
     fun open(uri: Uri?, id: String?, password: CharArray? = null) = runTask {
-        val book = try { withContext(Dispatchers.IO) { if (uri != null) library.collect(uri,password) else library.reopen(requireNotNull(id),password) }.also { secret = password?.copyOf() } }
+        ReaderPerf.mark("dispatch")
+        val generation = authorization.get()
+        val openJob = currentCoroutineContext().job
+        val pendingSession = ProtectedPdfSession { generation == authorization.get() && openJob.isActive }
+        try {
+        val book = try { withContext(Dispatchers.IO) {
+            if (uri != null) library.collect(uri, password, protectedSession = pendingSession)
+            else runInterruptible { library.reopen(requireNotNull(id), password, protectedSession = pendingSession) }
+        } }
         catch (e: cn.yuegou.storage.PdfPasswordException) { badPassword = e.wrongPassword; pendingPassword = uri to id; return@runTask }
-        finally { password?.fill('\u0000') }
+        if (book.encrypted) ReaderPerf.mark("unlock_done")
         pendingPassword = null
         // Reopening can repair text blocks and remap or invalidate the selected note.
         val selected = incoming.note
         if (selected != null && selected.revision != book.revision) {
             refreshBooks()
-            incoming.note = book.lookupNote(selected.id, notes)
+            incoming.note = withContext(Dispatchers.IO) { book.lookupNote(selected.id, library.notes(book.id)) }
             if (incoming.note == null) {
                 error = "原文位置已失效，无法跳转"
                 return@runTask
             }
         }
         prepared = if (book.format == BookFormat.PDF && !book.encrypted && !book.readOnlyOriginal && incoming.note == null) {
-            withContext(Dispatchers.IO) { PreparedPdf(PdfWorkspace.open(ctx,book),library.pdfPosition(book)) }
+            val start = System.nanoTime()
+            withContext(Dispatchers.IO) {
+                PreparedPdf(PdfWorkspace.open(ctx,book),library.pdfPosition(book))
+            }.also { ReaderPerf.add("workspace", System.nanoTime() - start) }
         } else null
+        if (book.encrypted && (generation != authorization.get() ||
+                !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))) return@runTask
         active = book
+        changedReaders.add(book.id)
         val mode = if (incoming.note != null) "lookup" else "normal"
         nav.navigate("read/${book.id}/$mode") { popUpTo("shelf") }
+        clearSession()
+        if (book.encrypted) {
+            protectedSession = pendingSession
+        }
         // Start the initial indexed read while the destination is composing. The
         // navigation entry owns the same model and closes it even on a quick back.
         if (book.format != BookFormat.PDF && mode == "normal") {
@@ -146,8 +233,12 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
             if (destination.arguments?.getString("id") == book.id) {
                 ViewModelProvider.create(destination, viewModelFactory {
                     initializer { ReadingText(book, library, null) }
-                })[ReadingText::class]
+                })[ReadingText::class].open(ctx.resources.configuration)
             }
+        }
+        } finally {
+            password?.fill('\u0000')
+            if (protectedSession !== pendingSession) pendingSession.close()
         }
     }
     fun removeBook(book: Book) = runTask("正在移除资料", allowCancel = false) {
@@ -215,7 +306,9 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                         } else Shelf(
                             books = books, favoriteIds = favoriteIds, library = library,
                             sort = shelfSort, changeSort = { v -> scope.launch { ctx.settings.edit { it[sortKey] = v.name } } },
-                            topics = topics, notes = notes, decor = decor, mutate = ::mutate,
+                            topics = topics, notes = notes, notesEpoch = notesEpoch,
+                            onNotes = { epoch, rows -> if (epoch == notesEpoch) notes = rows },
+                            decor = decor, mutate = ::mutate,
                             reference = { incoming.note = it; open(null,it.bookId) },
                             pick = { target ->
                                 incoming.target = target
@@ -231,7 +324,10 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                 composable("read/{id}/{mode}") { entry ->
                     // 离场动画期间旧阅读器仍可重组，不能替下一页触发返回或解锁。
                     fun leave() {
-                        if (nav.currentBackStackEntry?.id == entry.id) nav.popBackStack()
+                        if (nav.currentBackStackEntry?.id == entry.id) {
+                            ReaderPerf.mark("navigate_back")
+                            nav.popBackStack()
+                        }
                     }
                     val lookup = entry.arguments?.getString("mode") == "lookup"
                     val ref = remember(entry.id) { incoming.note.takeIf { lookup } }
@@ -242,11 +338,12 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                     val id = entry.arguments?.getString("id")
                     val book = active?.takeIf { it.id == id } ?: books.find { it.id == id }
                     if (book != null && (!book.encrypted || active?.id == id)) key(entry.id) {
+                        ReaderPerf.mark("reader")
                         val register = remember(entry.id) { { guard: LeaveGuard? ->
                             if (guard == null) leaveGuards.remove(entry.id) else leaveGuards[entry.id] = guard
                             Unit
                         } }
-                        if (book.format == BookFormat.PDF) Reader(book, library, secret, registerLeaveGuard = register, reference = ref, prepared = prepared) { leave() }
+                        if (book.format == BookFormat.PDF) Reader(book, library, null, registerLeaveGuard = register, reference = ref, prepared = prepared, protectedSession = protectedSession) { leave() }
                         else Box(Modifier.fillMaxSize().safeDrawingPadding()) { TextReader(book, library, ref, register) { leave() } }
                     }
                     else if (book?.encrypted == true) LaunchedEffect(id) { if (nav.currentBackStackEntry?.id == entry.id) { leave(); open(null,id) } }

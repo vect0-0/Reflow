@@ -199,6 +199,18 @@ class PdfViewDeviceTest {
             }
             awaitPage(colors[0], 1, checkFirstContent = true)
             inst.runOnMainSync {
+                val initial = checkNotNull(view!!.captureViewport())
+                val run = ReaderPerf.begin()
+                try {
+                    gesture(false)
+                    val swipe = checkNotNull(view!!.gestureTrace)
+                    view!!.restoreViewport(initial)
+                    samples()
+                    assertEquals(PdfGestureTrace.Status.CANCELLED, swipe.status)
+                    assertTrue(swipe.commitNs == null && view!!.gestureTrace == null)
+                } finally {
+                    ReaderPerf.finish(run)
+                }
                 repeat(12) { gesture(false) }
                 assertTrue("连续快速滑动应跨越多页", current.get() >= 3)
                 view!!.jump(6)

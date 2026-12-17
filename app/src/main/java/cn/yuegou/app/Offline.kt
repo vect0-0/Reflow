@@ -47,7 +47,23 @@ internal fun publicAddress(raw: String): String? = runCatching {
 
 private data class ResponseInfo(val url: URI, val type: String, val charset: String?)
 
-private suspend fun Call.writeBody(body: ResponseBody, target: File, limit: Long, progress: (Long) -> Unit) =
+internal class DownloadBudget(private var free: Long) {
+    inner class Reservation {
+        private var taken = 0L
+        fun reserve(bytes: Int) = synchronized(this@DownloadBudget) {
+            require(bytes >= 0)
+            if (bytes > free) throw InsufficientSpace()
+            free -= bytes
+            taken += bytes
+        }
+        fun discard() = synchronized(this@DownloadBudget) {
+            free += taken
+            taken = 0
+        }
+    }
+}
+
+private suspend fun Call.writeBody(body: ResponseBody, target: File, limit: Long, shared: DownloadBudget.Reservation?, progress: (Long) -> Unit) =
     coroutineScope {
         // 发布时需另写私有副本。分块传输没有 Content-Length，也要在写入前检查空间。
         val budget = requireNotNull(target.parentFile).usableSpace / 2
@@ -73,6 +89,7 @@ private suspend fun Call.writeBody(body: ResponseBody, target: File, limit: Long
                         count += n
                         if (count > budget) throw InsufficientSpace()
                         if (count > limit) throw OfflineFailure("单项资源超出可解析大小")
+                        shared?.reserve(n)
                         output.write(buffer,0,n)
                         progress(count)
                     }
@@ -89,7 +106,8 @@ private suspend fun Call.writeBody(body: ResponseBody, target: File, limit: Long
         }
     }
 
-private suspend fun fetch(url: String, target: File, image: Boolean, progress: (Long) -> Unit): ResponseInfo {
+private suspend fun fetch(url: String, target: File, image: Boolean, shared: DownloadBudget.Reservation? = null,
+                          progress: (Long) -> Unit): ResponseInfo {
     var address = checkedAddress(url)
     repeat(6) {
         val context = currentCoroutineContext()
@@ -120,19 +138,20 @@ private suspend fun fetch(url: String, target: File, image: Boolean, progress: (
             if (!image && type !in setOf("text/html","application/xhtml+xml","application/pdf","application/octet-stream","text/markdown","text/plain"))
                 throw OfflineFailure("不支持的网页类型")
             val limit = if (type.startsWith("text/") || type == "application/xhtml+xml") 12L shl 20 else Long.MAX_VALUE
-            call.writeBody(body,target,limit,progress)
+            call.writeBody(body,target,limit,shared,progress)
             return ResponseInfo(address,type,media?.charset()?.name())
         }
     }
     throw OfflineFailure("重定向次数过多")
 }
 
-internal suspend fun downloadImage(url: String, dest: File): Unit = withContext(Dispatchers.IO) {
+internal suspend fun downloadImage(url: String, dest: File, shared: DownloadBudget? = null): Unit = withContext(Dispatchers.IO) {
     val dir = requireNotNull(dest.parentFile)
     dir.mkdirs()
     val part = File.createTempFile("img-", ".part",dir)
+    val reservation = shared?.Reservation()
     try {
-        val info = fetch(url,part,true) {}
+        val info = fetch(url,part,true,reservation) {}
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(part.path,bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outMimeType != info.type)
@@ -142,7 +161,7 @@ internal suspend fun downloadImage(url: String, dest: File): Unit = withContext(
         ensureActive()
         Files.move(part.toPath(),dest.toPath(),StandardCopyOption.REPLACE_EXISTING)
         Unit
-    } finally { part.delete() }
+    } finally { if (part.delete()) reservation?.discard() }
 }
 
 internal data class Article(val markdown: String, val images: Map<String,String>)
@@ -250,8 +269,16 @@ internal suspend fun saveOffline(library: Library, book: Book, cache: File, merg
     progress: (String) -> Unit): Book = withContext(Dispatchers.IO) {
     val stage = Files.createTempDirectory(cache.toPath(),"offline-").toFile()
     try {
+        var lastUpdate = System.nanoTime() - 150_000_000L
+        fun report(message: () -> String) = synchronized(stage) {
+            val now = System.nanoTime()
+            if (now - lastUpdate >= 150_000_000L) {
+                lastUpdate = now
+                progress(message())
+            }
+        }
         val input = File(stage,"response.pdf")
-        val info = fetch(requireNotNull(book.url),input,false) { progress("已下载 " + it / 1024 + " KB") }
+        val info = fetch(requireNotNull(book.url),input,false) { report { "已下载 " + it / 1024 + " KB" } }
         ensureActive()
         val header = ByteArray(5)
         input.inputStream().use { it.read(header) }
@@ -266,22 +293,41 @@ internal suspend fun saveOffline(library: Library, book: Book, cache: File, merg
             val markdown = info.type == "text/markdown" || info.url.path.endsWith(".md",ignoreCase=true)
             markdownArticle(body,info.url,plainText=!markdown)
         } else extractArticle(Jsoup.parse(input,info.charset,info.url.toASCIIString()))
-        val missing = mutableListOf<String>()
-        article.images.entries.forEachIndexed { index, (address,asset) ->
-            ensureActive()
-            progress("插图 " + (index+1) + " / " + article.images.size)
-            try {
-                if (address.isBlank()) throw OfflineFailure("缺少地址")
-                val target = checkedAddress(address,info.url)
-                downloadImage(target.toASCIIString(),File(stage,asset))
-            } catch (e: CancellationException) { throw e }
-            catch (e: InsufficientSpace) { throw e }
-            catch (_: Exception) { missing += "插图 " + (index+1) }
+        val body = File(stage, "body.md")
+        body.writeText(article.markdown)
+        val free = stage.usableSpace - body.length()
+        if (free < 0) throw InsufficientSpace()
+        val budget = DownloadBudget(free / 2)
+        val images = article.images.entries.toList()
+        val next = java.util.concurrent.atomic.AtomicInteger()
+        val completed = java.util.concurrent.atomic.AtomicInteger()
+        val failed = BooleanArray(images.size)
+        // Join all workers before discarding the staging tree, including cancellation.
+        coroutineScope {
+            repeat(minOf(3, images.size)) {
+                launch {
+                    while (true) {
+                        ensureActive()
+                        val index = next.getAndIncrement()
+                        if (index >= images.size) break
+                        val (address, asset) = images[index]
+                        try {
+                            if (address.isBlank()) throw OfflineFailure("缺少地址")
+                            val target = checkedAddress(address,info.url)
+                            downloadImage(target.toASCIIString(), File(stage,asset), budget)
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: InsufficientSpace) { throw e }
+                        catch (_: Exception) { failed[index] = true }
+                        completed.incrementAndGet()
+                        report { "插图 ${completed.get()} / ${images.size}" }
+                    }
+                }
+            }
         }
+        val missing = failed.indices.filter { failed[it] }.map { "插图 " + (it+1) }
         if (book.format == BookFormat.WEB && missing.isNotEmpty())
             throw OfflineFailure("刷新时有资源缺失，已保留原快照")
-        File(stage,"body.md").writeText(article.markdown)
-        progress("正在校验本地快照")
+        report { "正在校验本地快照" }
         ensureActive()
         runInterruptible { library.publishSnapshot(book,stage,missing) }
     } finally { stage.deleteRecursively() }

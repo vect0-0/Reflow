@@ -124,7 +124,8 @@ private fun Book.position() = when {
 @OptIn(ExperimentalFoundationApi::class,ExperimentalMaterial3Api::class)
 @Composable internal fun Shelf(
     books: List<Book>, favoriteIds: Set<String>,
-    library: Library, topics: List<Topic>, notes: List<PersonalNote>,
+    library: Library, topics: List<Topic>, notes: Map<String,List<PersonalNote>>?,
+    notesEpoch: Long, onNotes: (Long, Map<String,List<PersonalNote>>) -> Unit,
     decor: LibraryStyle, mutate: (suspend () -> Unit) -> Unit, reference: (PersonalNote) -> Unit,
     sort: ShelfSort, changeSort: (ShelfSort) -> Unit,
     pick: (Intake) -> Unit, addLink:(Intake)->Unit, open: (Book) -> Unit,
@@ -149,16 +150,40 @@ private fun Book.position() = when {
         orderDocuments(visibleBooks(scoped, recent, if (tab == 0) section else ShelfSection.RECENT,
             favoriteIds, term, matches, sort), sort)
     }
-    val hits = remember(notes,books,topic,tab,term,section,model.noteBook,model.noteKind,favoriteIds,topics) {
-        notes.filter { n ->
-            val b = byId[n.bookId] ?: return@filter false
-            b.inTopic(topic) && !b.encrypted &&
-                (tab!=0 || (section!=ShelfSection.STARS || b.id in favoriteIds) && (section!=ShelfSection.ALL || b.topicIds.isEmpty())) &&
-                (tab!=2 || ((model.noteBook==null || model.noteBook==b.id) && (model.noteKind==0 || n.highlight==(model.noteKind==2)))) &&
-                (n.body.contains(term,true) || n.quote.contains(term,true) || b.name.contains(term,true) ||
-                    topics.any { it.id in b.topicIds && it.name.contains(term,true) })
+    val needNotes = notePage || term.isNotEmpty()
+    var noteFailure by remember(notesEpoch) { mutableStateOf(false) }
+    LaunchedEffect(needNotes, notesEpoch, noteFailure) {
+        if (needNotes && notes == null && !noteFailure) {
+            try {
+                val grouped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    library.notes().groupBy { it.bookId }
+                }
+                onNotes(notesEpoch, grouped)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { noteFailure = true }
         }
     }
+    val noteBook = model.noteBook
+    val noteKind = model.noteKind
+    val filter = remember(needNotes,topic,tab,term,section,noteBook,noteKind) { Any() }
+    val request = remember(filter,notesEpoch,notes,books,favoriteIds,topics) { Any() }
+    var result by remember(filter) { mutableStateOf<Pair<Any,List<PersonalNote>>?>(null) }
+    LaunchedEffect(request) {
+        if (!needNotes || notes == null) return@LaunchedEffect
+        val rows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            notes.values.asSequence().flatten().filter { n ->
+                val b = byId[n.bookId] ?: return@filter false
+                b.inTopic(topic) && !b.encrypted &&
+                    (tab!=0 || (section!=ShelfSection.STARS || b.id in favoriteIds) && (section!=ShelfSection.ALL || b.topicIds.isEmpty())) &&
+                    (tab!=2 || ((noteBook==null || noteBook==b.id) && (noteKind==0 || n.highlight==(noteKind==2)))) &&
+                    (n.body.contains(term,true) || n.quote.contains(term,true) || b.name.contains(term,true) ||
+                        topics.any { it.id in b.topicIds && it.name.contains(term,true) })
+            }.sortedWith(compareByDescending<PersonalNote> { it.updated }.thenBy { it.id }).toList()
+        }
+        result = request to rows
+    }
+    val hits = result?.second.orEmpty()
+    val ready = result?.first === request
     var panel by remember { mutableStateOf("") }
     var target by remember { mutableStateOf<Book?>(null) }
     var draft by remember { mutableStateOf<LibraryStyle?>(null) }
@@ -307,7 +332,13 @@ private fun Book.position() = when {
                             }
                         }
                         if (notePage || term.isNotEmpty()) {
-                            item { Text("笔记 · "+hits.size,Modifier.padding(12.dp)) }
+                            item {
+                                when {
+                                    noteFailure -> TextButton({ noteFailure = false }) { Text("笔记读取失败，重试") }
+                                    !ready -> LinearProgressIndicator()
+                                    else -> Text("笔记 · "+hits.size,Modifier.padding(12.dp))
+                                }
+                            }
                             items(hits,key={"note:"+it.id}) { n ->
                                 byId[n.bookId]?.let { NoteRow(n,it,library,reference) { mutate {} } }
                             }
@@ -339,7 +370,12 @@ private fun Book.position() = when {
         "下载" -> if (book != null) OfflineDialog(book,library,::close) { close();mutate {} }
         "格式转换" -> if (book != null) ConvertDialog(book,library.file(book),::close)
         "图片转 PDF" -> PhotosToPdf(::close)
-        "导出笔记" -> ExportNotes(hits,books,::close)
+        "导出笔记" -> if (ready) ExportNotes(hits,books,::close) else AlertDialog(
+            onDismissRequest = ::close,
+            text = { if (noteFailure) Text("笔记读取失败") else LinearProgressIndicator() },
+            confirmButton = { if (noteFailure) TextButton({ noteFailure = false }) { Text("重试") } },
+            dismissButton = { TextButton(::close) { Text("取消") } }
+        )
         else -> ModalBottomSheet(::close, sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=20.dp).imePadding()) {
                 Text(panel,style=MaterialTheme.typography.titleLarge)

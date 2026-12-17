@@ -32,6 +32,7 @@ data class PdfPosition(
 
 internal fun SQLiteDatabase.savePosition(book: Book, position: PdfPosition) = transaction {
     require(book.format == BookFormat.PDF && position.page <= book.pages)
+    if (positionFor(book) == position) return@transaction
     advance(book, position.page, 0)
     with(position) {
         execSQL("""INSERT OR REPLACE INTO pdf_positions(book_id,revision,page,zoom,x,y,l,t,r,b,mode,gap)
@@ -55,22 +56,29 @@ internal fun SQLiteDatabase.positionFor(book: Book): PdfPosition? {
 
 internal fun SQLiteDatabase.advance(book: Book, page: Int, offset: Int) {
     require(!book.readOnlyOriginal && offset >= 0 && page in 1..book.pages)
-    compileStatement("UPDATE books SET position=?,text_offset=? WHERE id=? AND revision=? AND pages>=?").use {
+    compileStatement("""UPDATE books SET position=?1,text_offset=?2
+        WHERE id=?3 AND revision=?4 AND pages>=?1 AND (position<>?1 OR text_offset<>?2)""").use {
         it.bindLong(1, page.toLong())
         it.bindLong(2, offset.toLong())
         it.bindString(3, book.id)
         it.bindLong(4, book.revision)
-        it.bindLong(5, page.toLong())
-        check(it.executeUpdateDelete() == 1) { "资料版本已更改，请重新打开" }
+        if (it.executeUpdateDelete() == 0) {
+            rawQuery("""SELECT 1 FROM books WHERE id=? AND revision=? AND pages>=?
+                AND position=? AND text_offset=?""",
+                arrayOf(book.id, book.revision.toString(), page.toString(), page.toString(), offset.toString())).use { row ->
+                check(row.moveToFirst()) { "资料版本已更改，请重新打开" }
+            }
+        }
     }
 }
 
-internal fun File.sha256(): String {
+internal fun File.sha256(checkAccess: (() -> Unit)? = null): String {
     val hash = MessageDigest.getInstance("SHA-256")
     inputStream().use { input ->
         val bytes = ByteArray(64 * 1024)
         while (true) {
             checkInterrupted()
+            checkAccess?.invoke()
             val n = input.read(bytes)
             if (n < 0) break
             hash.update(bytes, 0, n)

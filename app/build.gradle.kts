@@ -4,6 +4,13 @@ android {
  compileSdk = 36
  defaultConfig { minSdk = 26; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"; applicationId = "cn.yuegou.app"; targetSdk = 36; versionCode = 5; versionName = "2.1" }
  buildFeatures { compose = true }
+ buildTypes {
+     release {
+         isMinifyEnabled = true
+         isShrinkResources = true
+         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+     }
+ }
 }
 dependencies {
  implementation("ru.noties:jlatexmath-android:0.2.0")

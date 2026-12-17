@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TextDocumentTest {
+    @Test fun pausedMatchIteratorRetainsOverlapsAndDoesNotRevisitThePrefix() {
+        val loaded = IntArray(2002)
+        val doc = TextDocument(2002) { page ->
+            loaded[page-1]++
+            ReadLine("A",continues=page != 2002)
+        }
+        val iterator = doc.matches("aA").iterator()
+        repeat(1000) { i -> assertEquals(TextLocation(i+1,0,1,i+2),iterator.next()) }
+        doc.trim()
+        repeat(1001) { i -> assertEquals(TextLocation(1001+i,0,1,1002+i),iterator.next()) }
+        assertFalse(iterator.hasNext())
+        assertTrue(loaded.all { it == 1 })
+    }
+
     @Test fun spansLongLineFragmentsAndMapsInlineMarkdownBackToSource() {
         val rows = listOf(ReadLine("零甲",continues=true),ReadLine("乙丙"),TextDocument.markdown("## **丁**戊"))
         val doc = TextDocument(3) { rows[it-1] }
