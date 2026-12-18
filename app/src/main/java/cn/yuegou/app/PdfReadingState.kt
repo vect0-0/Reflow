@@ -33,6 +33,10 @@ internal class PdfReadingState(private val library: Library, private val book: B
     val searchOrigin = mutableStateOf<Pair<PdfRegion, ReaderViewport>?>(null)
     var referenceOrigin: Pair<PdfRegion, ReaderViewport>? = null
     var resumePage = book.page
+    /** Jump history for this reading session (survives configuration changes). */
+    val history = PdfPageNavigation()
+    /** Page to return to after an ordinary jump (TOC/slider); non-null holds the reading point. */
+    var returnPage by mutableStateOf<Int?>(null)
     val ui = ReaderUi()
     val workshopInput = mutableStateOf<WorkshopDraft?>(null)
     val draft = mutableStateOf<Draft?>(null)
@@ -94,7 +98,8 @@ internal class PdfReadingState(private val library: Library, private val book: B
         val view = viewport ?: return
         if (!painted || saving.value || work.source.readOnlyOriginal || work.preview != null ||
             reference.value != null || searchOrigin.value != null || markOrigin.value != null ||
-            editorViewport.value != null || editor.value != null || view.page !in 1..work.pages) return
+            editorViewport.value != null || editor.value != null || returnPage != null ||
+            view.page !in 1..work.pages) return
         val current = book.copy(revision = work.saved.revision, pages = work.pages, digest = work.saved.digest.ifEmpty { book.digest })
         val position = view.toPosition(crop.value)
         if (latest == (current to position)) return

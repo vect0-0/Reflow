@@ -153,8 +153,20 @@ class Library(context: Context, private val probe: OpenProbe? = null) {
         db.writableDatabase.removeNote(note)
     }
 
+    /** Topic names are UNIQUE COLLATE NOCASE; look them up the same way before inserting. */
+    private fun findTopic(name: String, exceptId: String? = null): Topic? {
+        val sql = "SELECT id,name FROM topics WHERE name = ? COLLATE NOCASE" +
+            (if (exceptId != null) " AND id <> ?" else "") + " LIMIT 1"
+        val args = if (exceptId != null) arrayOf(name, exceptId) else arrayOf(name)
+        return db.readableDatabase.rawQuery(sql, args).use { c ->
+            if (c.moveToFirst()) Topic(c.getString(0), c.getString(1)) else null
+        }
+    }
+
     fun addTopic(name: String): Topic = synchronized(catalogLock) {
-        val topic = Topic(UUID.randomUUID().toString(), validTitle(name))
+        val title = validTitle(name)
+        findTopic(title)?.let { return@synchronized it }
+        val topic = Topic(UUID.randomUUID().toString(), title)
         db.writableDatabase.execSQL("INSERT INTO topics(id,name) VALUES(?,?)",arrayOf(topic.id,topic.name))
         topic
     }
@@ -165,7 +177,9 @@ class Library(context: Context, private val probe: OpenProbe? = null) {
     }
 
     fun renameTopic(id: String, name: String) = synchronized(catalogLock) {
-        check(db.writableDatabase.update("topics",ContentValues().apply { put("name",validTitle(name)) },
+        val title = validTitle(name)
+        require(findTopic(title, id) == null) { "已有同名分类：$title" }
+        check(db.writableDatabase.update("topics",ContentValues().apply { put("name",title) },
             "id=?",arrayOf(id)) == 1) { "分类不存在" }
     }
 

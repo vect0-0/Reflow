@@ -1,10 +1,12 @@
 package cn.yuegou.app
 
 import cn.yuegou.engine.TextLocation
+import cn.yuegou.engine.InlineMark
 import cn.yuegou.storage.BookFormat
 import cn.yuegou.storage.TextBlock
 import cn.yuegou.storage.TextKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TextPagesTest {
@@ -49,5 +51,22 @@ class TextPagesTest {
             assertEquals(block.text,block.copy(kind=TextKind.CODE).project(format).text)
         }
         assertEquals(block.text,block.project(BookFormat.TXT).text)
+    }
+
+    @Test fun tableProjectionCarriesInlineMathAndKeepsSourceOffsets() {
+        val source = "| Sigmoid | \$\\frac{1}{1+e^{-x}}\$ | \$(0,1)\$ |"
+        val block = TextBlock(source,0,0,false,TextKind.TABLE,175)
+        for (format in listOf(BookFormat.MARKDOWN,BookFormat.WEB)) {
+            val line = block.project(format)
+            assertEquals(source,line.text)
+            assertTrue(line.horizontal)
+            val math = line.marks.filter { it.kind == InlineMark.Kind.MATH }
+            assertEquals(listOf("\$\\frac{1}{1+e^{-x}}\$","\$(0,1)\$"),
+                math.map { line.text.substring(it.start,it.end) })
+            for (mark in math) assertEquals(source.indexOf(line.text.substring(mark.start,mark.end)),line.source(mark.start))
+        }
+        // TXT never gains markdown marks.
+        assertEquals(source,block.project(BookFormat.TXT).text)
+        assertTrue(block.project(BookFormat.TXT).marks.isEmpty())
     }
 }

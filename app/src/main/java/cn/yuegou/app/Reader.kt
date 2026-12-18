@@ -114,8 +114,8 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
     var confirmCancelInput by remember { mutableStateOf(false) }
     var input by state.input
     var markCandidates by remember { mutableStateOf<List<String>?>(null) }
-    val history = remember { PdfPageNavigation() }
-    var page by state.page; var returnPage by remember { mutableStateOf<Int?>(null) }
+    val history = state.history
+    var page by state.page; val returnPage = state.returnPage
     var pdf by remember { mutableStateOf<PdfView?>(null) }; var crop by state.crop
     var bookmarks by remember(book.id, work.saved.revision) { mutableStateOf(emptyList<Int>()) }
     var bookmarksReady by remember(book.id, work.saved.revision) { mutableStateOf(false) }
@@ -290,7 +290,7 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
         clear()
         preview = null
         if (reference != null || searchOrigin != null || discussionOrigin != null) pdf?.jump(to)
-        else history.jump(page,to,book.pages)?.let { pdf?.jump(it); returnPage = history.returnPage }
+        else history.jump(page,to,book.pages)?.let { state.returnPage = history.returnPage; pdf?.jump(it) }
     }
     fun locateSearch(index: Int) {
         val hit=searchHits.getOrNull(index) ?: return
@@ -459,7 +459,7 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
     } }
     BackHandler { goBack() }
     val canContinue = firstPaint && !state.toolsOnly && work.preview == null && !saving && !book.readOnlyOriginal && pendingLocate == null &&
-        (located != null || searchOrigin != null || (reference != null && state.resolvedReference == reference?.id))
+        (located != null || searchOrigin != null || returnPage != null || (reference != null && state.resolvedReference == reference?.id))
     fun continueHere() {
         if (!canContinue) return
         val view = pdf?.captureViewport() ?: return
@@ -475,6 +475,8 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
         preview = null
         located = null
         discussionOrigin = null
+        state.returnPage = null
+        history.clear()
         state.progress()
         ui.motion()
     }
@@ -673,12 +675,17 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
                     ) {
                         if (dirty || temporary || returnPage != null) FlowRow {
                             if (dirty && !temporary) TextButton(enabled = !saving, onClick = { save() }) { Text("保存副本") }
-                            if (temporary && !state.toolsOnly) TextButton(enabled = canContinue, onClick = ::continueHere) { Text("从这里继续读") }
-                            else returnPage?.let { p ->
-                                TextButton(onClick = { clear(); history.takeReturnPage()?.let { pdf?.jump(it) }; returnPage = null }) {
+                            returnPage?.let { p ->
+                                TextButton(onClick = {
+                                    state.returnPage = null
+                                    val target = history.takeReturnPage()
+                                    clear()
+                                    target?.let { pdf?.jump(it) }
+                                }) {
                                     Text("返回第 $p 页")
                                 }
                             }
+                            if ((temporary || returnPage != null) && !state.toolsOnly) TextButton(enabled = canContinue, onClick = ::continueHere) { Text("从这里继续读") }
                         }
                     }
                     }
@@ -822,6 +829,8 @@ private fun WorkingReader(state: PdfReadingState, work: PdfWorkspace, library: L
             LaunchedEffect(file) {try { if(workshopInput==null) workshopInput=work.workshopInput(page) } catch(e:CancellationException){throw e}catch(e:Exception){status=e.localizedMessage;dismissTool()} }
             workshopInput?.let { inputFile -> WorkshopDialog(inputFile,book,page,library,{workshopInput=null;dismissTool()},{result,map ->
                 page=work.restage(inputFile,result,map,page)
+                history.remapReturnPage(map)
+                state.returnPage = history.returnPage
                 state.viewport=null; parsed=null;preview=null;clear();workshopInput=null;tool=""
             },{status=it},{workshopLeave=it}) }
         }

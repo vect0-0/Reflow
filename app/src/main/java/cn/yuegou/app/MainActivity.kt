@@ -58,12 +58,15 @@ class MainActivity : ComponentActivity() {
 
     private val incoming by viewModels<Inbox>()
     private fun receive(intent: Intent?) = incoming.receive(intent)
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); receive(intent) }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val clear = android.graphics.Color.TRANSPARENT
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.light(clear, clear), navigationBarStyle = SystemBarStyle.light(clear, clear))
-        if (savedInstanceState == null) receive(intent) else incoming.guarding = false
+        // A retained ViewModel (rotation) already owns the launch intent; a new ViewModel means
+        // the process was recreated and the intent must be accepted again (it may be a new share).
+        if (savedInstanceState == null || !incoming.launchConsumed) incoming.receiveLaunch(intent)
+        else incoming.guarding = false
         val library = Library(applicationContext, object : cn.yuegou.storage.OpenProbe {
             override fun start(stage: String) = ReaderPerf.start(stage)
             override fun end(stage: String, start: Long) = ReaderPerf.end(stage, start)
@@ -367,7 +370,7 @@ internal fun Reflow(activity: ComponentActivity, library: Library, incoming: Inb
         } }
         incoming.collecting?.let { request ->
             key(request) { CollectDialog(request, library, topics, create = { name, ready ->
-                val existing = topics.find { it.name == name }
+                val existing = topics.find { it.name.equals(name, ignoreCase = true) }
                 if (existing != null) ready(existing) else runTask("新建分类", false) {
                     val topic = withContext(Dispatchers.IO) { library.addTopic(name) }
                     refreshBooks()

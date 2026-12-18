@@ -34,4 +34,16 @@ class PdfPageNavigationTest {
         navigation.clear()
         assertNull(navigation.takeReturnPage())
     }
+
+    @Test fun returnPointFollowsEditedPageOrderAndDropsWhenRemoved() {
+        val navigation = PdfPageNavigation()
+        navigation.jump(3, 7, 10)
+        // New page 4 holds old page 3; new page 2 was deleted (null).
+        navigation.remapReturnPage(listOf(1, null, 2, 3, 4, 5, 6, 7, 8, 9))
+        assertEquals(4, navigation.returnPage)
+        // The old return page 4 disappeared, so the stale return target is dropped.
+        navigation.remapReturnPage(listOf(1, null, 2, 3, 5, 6, 7, 8, 9, 10))
+        assertNull(navigation.returnPage)
+        assertNull(navigation.takeReturnPage())
+    }
 }

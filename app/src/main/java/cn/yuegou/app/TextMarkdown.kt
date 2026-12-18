@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -29,8 +30,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.*
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import cn.yuegou.engine.InlineMark
 import cn.yuegou.engine.ReadLine
 import cn.yuegou.engine.ReaderMemory
@@ -232,8 +235,10 @@ internal fun CodeCopy(s: ReadingText, page: Int) {
 }
 
 @Composable
-internal fun TableRow(s: ReadingText, block: TextBlock, text: AnnotatedString, style: TextStyle,
+internal fun TableRow(s: ReadingText, page: Int, model: ParagraphModel, text: AnnotatedString, style: TextStyle,
                       selection: TextRange, select: (Int,Int) -> Unit) {
+    val block = model.block
+    val line = model.line
     if (block.text.all { it in "-:| \t" }) {
         HorizontalDivider()
         return
@@ -242,31 +247,148 @@ internal fun TableRow(s: ReadingText, block: TextBlock, text: AnnotatedString, s
     val shared = s.tables.getOrPut(block.group) { mutableIntStateOf(0) }
     LaunchedEffect(shared.intValue) { if (!scroll.isScrollInProgress) scroll.scrollTo(shared.intValue) }
     LaunchedEffect(scroll) { snapshotFlow { scroll.value }.collect { if (scroll.isScrollInProgress) shared.intValue = it } }
+    val header = page == block.group
+    val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
         val pieces = text.text.indices.filter { text[it] == '|' && (it == 0 || text[it-1] != '\\') }
         val edges = listOf(-1) + pieces + text.length
+        var column = 0
         for (cell in 1 until edges.size) {
             val start = edges[cell-1]+1
             val end = edges[cell]
             if ((start == 0 || end == text.length) && text.text.substring(start,end).isBlank()) continue
-            val range = TextRange(selection.min.coerceIn(start,end)-start,selection.max.coerceIn(start,end)-start)
+            val align = when (model.tableAlign.getOrNull(column)) { 1 -> TextAlign.Center; 2 -> TextAlign.End; else -> TextAlign.Start }
+            val cellStyle = style.copy(
+                fontWeight = if (header) FontWeight.Bold else style.fontWeight,
+                textAlign = align
+            )
             val cellText = text.subSequence(start,end)
-            val modifier = Modifier.width(148.dp).border(1.dp,MaterialTheme.colorScheme.outlineVariant).padding(8.dp)
-            SelectableLine(s,cellText,modifier,style,range,{ from,to -> select(start+from,start+to) })
+            val modifier = Modifier.width(148.dp)
+                .background(if (header) colors.surfaceVariant.copy(alpha = .55f) else Color.Transparent)
+                .border(1.dp,colors.outlineVariant).padding(8.dp)
+            val math = line.marks.filter { it.kind == InlineMark.Kind.MATH && it.start >= start && it.end <= end }
+            if (math.isNotEmpty() && FormulaCell(s,page,cellText,math.map { it.copy(start = it.start - start, end = it.end - start) },
+                    cellStyle, modifier)) {
+                column++
+                continue
+            }
+            val range = TextRange(selection.min.coerceIn(start,end)-start,selection.max.coerceIn(start,end)-start)
+            SelectableLine(s,cellText,modifier,cellStyle,range,{ from,to -> select(start+from,start+to) }, fillWidth = true)
+            column++
         }
     }
 }
 
+/** Language strip above a fenced code block; the whole block stays copyable from here. */
+@Composable
+internal fun CodeBlockHeader(s: ReadingText, page: Int, language: String) {
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(language.ifBlank { "代码" }, Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        CodeCopy(s, page)
+    }
+}
+
+private fun copyPlain(text: String, clipboard: androidx.compose.ui.platform.ClipboardManager, scope: kotlinx.coroutines.CoroutineScope) {
+    scope.launch { runCatching { clipboard.setText(AnnotatedString(text)) } }
+}
+
+/**
+ * Mermaid fences are drawn as diagrams when the flowchart parser understands them. Any syntax the
+ * renderer does not support falls back to the complete fence source instead of hiding content.
+ */
+@Composable
+internal fun MermaidBlock(s: ReadingText, page: Int, model: ParagraphModel) {
+    val source = model.mermaid.orEmpty()
+    val flow = remember(source) { parseMermaid(source) }
+    val colors = MaterialTheme.colorScheme
+    if (flow != null) {
+        MermaidDiagram(flow, Modifier.fillMaxWidth().padding(vertical = 6.dp))
+        return
+    }
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(model.fenceLanguage.ifBlank { "mermaid" }, Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge, color = colors.primary)
+        TextButton(onClick = { copyPlain(source, clipboard, scope) }) { Text("复制代码") }
+    }
+    Box(Modifier.fillMaxWidth().background(colors.surfaceVariant)
+        .horizontalScroll(rememberScrollState()).padding(8.dp)) {
+        Text(source, style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp,
+            lineHeight = 22.sp, color = colors.onSurface))
+    }
+}
+
+/** Renders a table cell whose inline `$...$` spans become bitmaps instead of raw source. */
+@Composable
+private fun FormulaCell(s: ReadingText, page: Int, text: AnnotatedString, math: List<InlineMark>,
+                        style: TextStyle, modifier: Modifier = Modifier): Boolean {
+    if (math.isEmpty()) return false
+    val density = LocalDensity.current
+    val px = with(density) { style.fontSize.toPx() }
+    val width = LocalConfiguration.current.screenWidthDp
+    val drawables by key(text, math, style, px, width) {
+        produceState<List<android.graphics.Bitmap>?>(null) {
+            value = withContext(mathWorker) {
+                var remaining = ReaderMemory.FORMULA_BYTES
+                math.map { mark ->
+                    ensureActive()
+                    val formula = text.text.substring(mark.start, mark.end).trim().trim('$')
+                    val bitmap = s.pages.formulas.render(FormulaKey(formula, px, width, style), remaining)
+                        ?: return@withContext emptyList()
+                    remaining -= bitmap.allocationByteCount
+                    bitmap
+                }
+            }
+        }
+    }
+    val images = drawables ?: return false
+    if (images.isEmpty()) return false
+    val inline = mutableMapOf<String,InlineTextContent>()
+    val result = buildAnnotatedString {
+        var start = 0
+        for ((i, span) in math.withIndex()) {
+            append(text.subSequence(start, span.start))
+            val id = i.toString()
+            appendInlineContent(id, text.text.substring(span.start, span.end))
+            val drawable = images[i]
+            val placeholder = with(density) {
+                Placeholder(drawable.width.toSp(), drawable.height.toSp(), PlaceholderVerticalAlign.TextCenter)
+            }
+            inline[id] = InlineTextContent(placeholder) {
+                Image(drawable.asImageBitmap(), null, Modifier.fillMaxSize())
+            }
+            start = span.end
+        }
+        append(text.subSequence(start, text.length))
+    }
+    Box(modifier) {
+        Text(result, Modifier.fillMaxWidth(), style = style, inlineContent = inline,
+            onTextLayout = { ReaderPerf.mark("layout") })
+    }
+    return true
+}
+
 private val texCommand = Regex("""\\[a-zA-Z]+""")
-private val allowedCommands = """
-    alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi rho sigma
-    tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega frac tfrac
-    dfrac sqrt sum prod int iint oint lim min max sup inf det log ln exp sin cos tan sininfty infty times cdot
-    div pm mp le ge leq geq neq approx equiv propto sim partial nabla to rightarrow leftarrow Rightarrow
-    Leftarrow leftrightarrow forall exists in notin subset supset subseteq supseteq cup cap emptyset
-    left right langle rangle lvert rvert vert Vert text mathrm mathbf mathit mathcal mathbb operatorname
-    vec bar overline underline hat tilde dot ddot begin end cdots ldots dots quad qquad big Big displaystyle
-""".trim().split(Regex("""\s+""")).toSet()
+private val tagCommand = Regex("""\\tag\*?\{([^{}]*)\}""")
+private val ignoredFormulaCommand = Regex("""\\(?:nonumber|notag|label\*?\{[^{}]*\})""")
+
+/**
+ * JLaTeXMath 0.2.0 does not implement `\tag`. Move any tag to the end of the formula as
+ * ordinary text so the equation number stays visible instead of the whole formula failing.
+ */
+internal fun prepareFormula(source: String): String {
+    val tags = mutableListOf<String>()
+    var formula = tagCommand.replace(source) { match ->
+        tags += match.groupValues[1]
+        ""
+    }
+    formula = ignoredFormulaCommand.replace(formula, "")
+    if (tags.isNotEmpty())
+        formula = formula.trimEnd() + tags.joinToString(prefix = "\\qquad ", separator = "\\qquad ") { "($it)" }
+    return formula
+}
 
 private val mathWorker = Dispatchers.Default.limitedParallelism(1)
 private val imageWorkers = Dispatchers.IO.limitedParallelism(2)
@@ -283,13 +405,28 @@ internal class FormulaCache : android.util.LruCache<FormulaKey,android.graphics.
 
     fun render(key: FormulaKey, remaining: Int): android.graphics.Bitmap? {
         get(key)?.let { return it.takeIf { bmp -> bmp.allocationByteCount <= remaining } }
-        val formula = key.source
-        if (formula.isBlank() || formula.length > 1024 || formula.count { it == '{' } > 64 ||
-            '\u0000' in formula || texCommand.findAll(formula).any { it.value.drop(1) !in allowedCommands }) return null
+        val source = key.source
+        if (source.isBlank() || source.length > 1024 || source.count { it == '{' } > 64 || '\u0000' in source) return null
+        val formula = prepareFormula(source)
+        if (formula.isBlank() || formula.length > 1200 || formula.count { it == '{' } > 64 || '\u0000' in formula ||
+            texCommand.findAll(formula).any { it.value.drop(1) !in allowedFormulaCommands }) return null
         return try {
-            val drawable = JLatexMathDrawable.builder(formula).textSize(key.px).color(key.style.color.toArgb()).build()
-            val w = drawable.intrinsicWidth
-            val h = drawable.intrinsicHeight
+            var size = key.px
+            var drawable = JLatexMathDrawable.builder(formula).textSize(size).color(key.style.color.toArgb()).build()
+            var w = drawable.intrinsicWidth
+            var h = drawable.intrinsicHeight
+            if (w <= 0 || h <= 0) return null
+            if (!formulaFits(w,h,remaining)) {
+                // Large font settings can push a tall formula past the per-formula memory budget.
+                // Shrink the bitmap just enough to fit instead of dropping the formula to source.
+                val area = minOf(remaining, ReaderMemory.FORMULA_BYTES).toDouble() / 4.0
+                val scale = minOf(4096f / w, 2048f / h, kotlin.math.sqrt(area / (w.toDouble() * h)).toFloat()) * 0.98f
+                if (scale < 0.25f) return null
+                size = (key.px * scale).coerceAtLeast(8f)
+                drawable = JLatexMathDrawable.builder(formula).textSize(size).color(key.style.color.toArgb()).build()
+                w = drawable.intrinsicWidth
+                h = drawable.intrinsicHeight
+            }
             if (!formulaFits(w,h,remaining)) return null
             android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888).also {
                 drawable.setBounds(0,0,w,h)
@@ -339,6 +476,17 @@ internal fun FormulaLine(s: ReadingText, page: Int, styled: AnnotatedString, mod
     val images = drawables ?: return group > 0 && page != group
     if (images.isEmpty()) return false
     if (group > 0 && page != group) return true
+    if (group > 0) {
+        // Block formulas are drawn as a single image inside a scroll container. Going through
+        // inline placeholders constrains wide formulas to the viewport width and clips them.
+        val bitmap = images.first()
+        Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            Image(bitmap.asImageBitmap(), null,
+                Modifier.size(with(density) { bitmap.width.toDp() }, with(density) { bitmap.height.toDp() })
+                    .clickable(interactionSource = null, indication = null, onClickLabel = "查看公式源码") { s.rawFormula = id })
+        }
+        return true
+    }
     val inline = mutableMapOf<String,InlineTextContent>()
     val result = buildAnnotatedString {
         var start = 0
@@ -357,8 +505,7 @@ internal fun FormulaLine(s: ReadingText, page: Int, styled: AnnotatedString, mod
         }
         append(styled.subSequence(start,styled.length))
     }
-    Text(result,Modifier.then(if (group > 0) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
-        .clickable(onClickLabel="查看公式源码") { s.rawFormula = id },style=style,inlineContent=inline,
+    Text(result,Modifier.clickable(interactionSource = null, indication = null, onClickLabel="查看公式源码") { s.rawFormula = id },style=style,inlineContent=inline,
         onTextLayout = { ReaderPerf.mark("layout") })
     return true
 }

@@ -15,6 +15,16 @@ class OfflineTest {
         assertThrows(java.io.IOException::class.java) { checkedAddress("//example.org") }
         assertEquals("https://example.org/img",checkedAddress("../img",base).toString())
     }
+    @Test fun blocksLoopbackPrivateAndLinkLocalDestinations() {
+        for (url in listOf(
+            "http://127.0.0.1/x", "http://localhost/x", "http://10.0.0.1/x",
+            "http://172.16.0.1/x", "http://192.168.1.1/x", "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0/x", "http://[::1]/x", "http://[fc00::1]/x", "http://100.64.0.1/x")) {
+            assertThrows("expected blocked: $url", java.io.IOException::class.java) { checkedAddress(url) }
+        }
+        assertEquals("https://example.org/a", checkedAddress("https://example.org/a").toString())
+        assertEquals("https://example.org/a", checkedAddress("https://example.org/a", URI("https://example.org/root")).toString())
+    }
     @Test fun rejectsLoginAndScriptShells() {
         for (body in listOf(
             "<form><input type=password></form><p>请登录</p>", "<p>Enable JavaScript</p>", "<script>run()</script>",

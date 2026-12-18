@@ -645,7 +645,7 @@ private fun Book.position() = when {
                 dismissButton = { TextButton({ creating = false }, enabled = !creatingTopic) { Text("取消") } },
                 confirmButton = { TextButton({
                     val text = name.trim()
-                    val existing = topics.find { it.name == text }
+                    val existing = topics.find { it.name.equals(text, ignoreCase = true) }
                     fun selectCreated(topic: Topic) {
                         chosen += topic.id
                         creating = false
@@ -671,7 +671,7 @@ private fun Book.position() = when {
                         OutlinedTextField(name,{name=it},singleLine=true,label={Text("名称")})
                         Button({
                             val text=name.trim()
-                            val existing=topics.find { it.name==text }
+                            val existing=topics.find { it.name.equals(text, ignoreCase = true) }
                             when(panel) {
                                 "改显示名" -> if(book!=null) mutate {library.rename(book.itemId,text)}
                                 "分类改名" -> if(group!=null) mutate {library.renameTopic(group.id,text)}
@@ -725,8 +725,8 @@ private fun Book.position() = when {
                         Text(url)
                         UiActionRow(R.drawable.lc_arrow_up_right,"打开原链接") {
                             try {
-                                require(sharedLinks(url).singleOrNull()==url)
-                                context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+                                val target = checkedAddress(url)
+                                context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(target.toString())).addCategory(Intent.CATEGORY_BROWSABLE))
                                 close()
                             } catch (_:Exception) {Toast.makeText(context,"无法打开，可复制网址",Toast.LENGTH_SHORT).show()}
                         }

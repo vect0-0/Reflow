@@ -17,5 +17,16 @@ class PdfPageNavigation {
     /** Consumes the return point without creating another one. */
     fun takeReturnPage(): Int? = returnPage.also { clear() }
 
+    /**
+     * Rewrites the return point after page editing. [mapping] maps each new page number
+     * (index == new page - 1) to its old page number, or null when that slot has no old page.
+     * A return point whose page was removed is dropped.
+     */
+    fun remapReturnPage(mapping: List<Int?>) {
+        returnPage = returnPage?.let { old ->
+            mapping.indexOfFirst { it == old }.takeIf { it >= 0 }?.plus(1)
+        }
+    }
+
     fun clear() { returnPage = null }
 }

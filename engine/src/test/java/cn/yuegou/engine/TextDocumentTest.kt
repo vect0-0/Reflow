@@ -118,8 +118,17 @@ class TextDocumentTest {
         assertEquals(input.lines(), (1..plain.size).map { plain[it].text })
         val markdown = TextDocument.open(input, true)
         assertTrue(markdown[7].horizontal)
-        assertTrue(markdown[2].text.contains("ungranted"))
-        assertEquals(3, markdown.search("invalid").single().page)
+        // Image syntax is hidden; only the alt text stays in the readable projection. The
+        // (possibly remote) destination travels in the mark and is never fetched implicitly.
+        assertEquals("a", markdown[2].text)
+        val image = markdown[2].marks.single { it.kind == InlineMark.Kind.IMAGE }
+        assertEquals("../ungranted.png", image.url)
+        assertEquals("a", markdown[2].text.substring(image.start, image.end))
+        assertEquals("", markdown[3].text)
+        val remote = markdown[3].marks.single { it.kind == InlineMark.Kind.IMAGE }
+        assertEquals("https://invalid.example/a", remote.url)
+        assertTrue(markdown.search("ungranted").isEmpty())
+        assertTrue(markdown.search("invalid").isEmpty())
         assertTrue(markdown.search("").isEmpty())
     }
 }

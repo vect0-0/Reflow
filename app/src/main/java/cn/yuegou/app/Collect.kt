@@ -42,6 +42,20 @@ internal class Inbox : ViewModel() {
     var guarding by mutableStateOf(false)
     var editing by mutableStateOf(false)
     var target by mutableStateOf<Intake?>(null)
+    /** False until this ViewModel instance has taken the Activity's launch intent. */
+    var launchConsumed = false
+        private set
+
+    /**
+     * Called once per ViewModel (including after process death, where a new Inbox is created).
+     * Configuration changes keep the same ViewModel, so the launch intent is not queued twice.
+     */
+    fun receiveLaunch(intent: Intent?) {
+        if (launchConsumed) return
+        launchConsumed = true
+        receive(intent)
+    }
+
     fun receive(intent: Intent?) {
         if (intent == null) return
         val send = intent.action == Intent.ACTION_SEND
@@ -57,10 +71,36 @@ internal class Inbox : ViewModel() {
 
 internal fun sharedLinks(text: String): List<String> =
     Regex("""(?i)https?://[^\s<>"，。！？、【】]+""").findAll(text).mapNotNull {
-        val url = it.value.trimEnd('.', ',', ';', '）')
+        val url = trimSharedUrl(it.value)
         val parsed = runCatching { URI(url) }.getOrNull()
         url.takeIf { parsed?.host != null && parsed.rawUserInfo == null && parsed.port in -1..65535 }
     }.distinct().toList()
+
+/** Trim sentence punctuation; a closing bracket is kept only when the URL opens a matching one. */
+internal fun trimSharedUrl(value: String): String {
+    var end = value.length
+    fun unbalanced(open: Char, close: Char): Boolean {
+        var balance = 0
+        for (i in 0 until end) {
+            if (value[i] == open) balance++
+            else if (value[i] == close) balance--
+        }
+        return balance < 0
+    }
+    while (end > 0) {
+        val c = value[end - 1]
+        val cut = when (c) {
+            '.', ',', ';', ':', '!', '?', '。', '，', '；', '：', '！', '？', '、', '）' -> true
+            ')' -> unbalanced('(', ')')
+            ']' -> unbalanced('[', ']')
+            '}' -> unbalanced('{', '}')
+            else -> false
+        }
+        if (!cut) break
+        end--
+    }
+    return value.substring(0, end)
+}
 
 @Composable internal fun TopicChecks(topics: List<Topic>, ids: Set<String>, enabled: Boolean = true,
     change: (Set<String>) -> Unit) {

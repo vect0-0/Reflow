@@ -9,7 +9,9 @@ import androidx.compose.ui.platform.LocalContext
 import cn.yuegou.storage.*
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.*
@@ -27,15 +29,52 @@ private open class OfflineFailure(message: String) : IOException(message)
 private class InsufficientSpace : OfflineFailure("可用空间不足，未保存离线资料")
 private val http by lazy {
     OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false).cookieJar(CookieJar.NO_COOKIES).build()
+        .retryOnConnectionFailure(false).cookieJar(CookieJar.NO_COOKIES)
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val addresses = Dns.SYSTEM.lookup(hostname)
+                // Validate the address actually used for the connection (DNS rebinding included).
+                if (addresses.any(::forbiddenAddress)) throw UnknownHostException("address is not public")
+                return addresses
+            }
+        }).build()
+}
+
+// User-initiated downloads must not be able to probe the device, its LAN or metadata services.
+private fun forbiddenAddress(address: InetAddress): Boolean {
+    if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+        address.isSiteLocalAddress || address.isMulticastAddress) return true
+    val bytes = address.address
+    if (bytes.size == 4) {
+        val a = bytes[0].toInt() and 0xff
+        val b = bytes[1].toInt() and 0xff
+        if (a == 100 && b in 64..127) return true                      // carrier-grade NAT
+        if (a == 198 && (b == 18 || b == 19)) return true               // benchmarking
+        if (a == 192 && b == 0 && (bytes[2].toInt() and 0xff) == 0) return true // protocol assignments
+        if (a == 0) return true                                         // "this network"
+    } else if (bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc) return true // IPv6 unique local
+    return false
+}
+
+/** Reject literal loopback/private hosts without a DNS lookup; hostnames are checked by [http]'s Dns. */
+private fun forbiddenHostLiteral(host: String): Boolean {
+    val name = host.trimEnd('.').lowercase()
+    if (name == "localhost" || name.endsWith(".localhost")) return true
+    val candidate = name.removeSurrounding("[", "]")
+    val looksLikeIp = candidate.contains(':') || candidate.all { it.isDigit() || it == '.' }
+    if (!looksLikeIp) return false
+    val parsed = runCatching { InetAddress.getByName(candidate) }.getOrNull() ?: return true
+    return forbiddenAddress(parsed)
 }
 
 internal fun checkedAddress(address: String, base: URI? = null): URI {
     val url = try { base?.resolve(address) ?: URI(address) }
         catch (_: Exception) { throw OfflineFailure("网址无效") }
-    if (url.host.isNullOrBlank() || url.rawUserInfo != null || url.port !in -1..65535 ||
+    val host = url.host
+    if (host.isNullOrBlank() || url.rawUserInfo != null || url.port !in -1..65535 ||
         url.scheme?.lowercase() !in listOf("http","https") ||
-        base?.scheme.equals("https",true) && !url.scheme.equals("https",true))
+        base?.scheme.equals("https",true) && !url.scheme.equals("https",true) ||
+        forbiddenHostLiteral(host))
         throw OfflineFailure("网址或重定向不安全")
     return url
 }

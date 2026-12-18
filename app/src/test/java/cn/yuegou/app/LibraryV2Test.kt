@@ -25,6 +25,15 @@ class LibraryV2Test {
         assertTrue(sharedLinks("file:///tmp/test https://user@example.com/ https:///a").isEmpty())
     }
 
+    @Test fun sharedLinksTrimSentencePunctuationButKeepBalancedBrackets() {
+        assertEquals(listOf("https://example.org/a"), sharedLinks("见 (https://example.org/a)。"))
+        assertEquals(listOf("https://en.wikipedia.org/wiki/Foo_(bar)"),
+            sharedLinks("详见 https://en.wikipedia.org/wiki/Foo_(bar)。"))
+        assertEquals(listOf("https://example.org/b"), sharedLinks("[说明](https://example.org/b)"))
+        assertEquals("https://example.org/a", trimSharedUrl("https://example.org/a)"))
+        assertEquals("https://example.org/a?x=1&y=2", trimSharedUrl("https://example.org/a?x=1&y=2."))
+    }
+
     @Test fun appearanceAndSortingSurviveLibraryDecorations() {
         val key=stringPreferencesKey("librarySkin")
         val sort=stringPreferencesKey("shelfSort")
