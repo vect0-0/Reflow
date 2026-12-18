@@ -60,7 +60,9 @@ public class PdfAcceptanceTest {
         if (("更多操作：" + FILE).equals(match.getContentDescription())) match.click();
         else match.longClick();
         text("从书架移除").click();
-        get(By.textContains("《" + FILE + "》"));
+        text("从书架移除？");
+        text(FILE);
+        text("来源文件和独立导出的文件会保留。");
         text("取消");
     }
 
@@ -97,9 +99,9 @@ public class PdfAcceptanceTest {
             device.wait(Until.hasObject(By.desc("阅读设置")), 1400);
         }
         assertTrue("Reader toolbar was not shown; foreground=" + device.getCurrentPackageName(), device.hasObject(By.desc("阅读设置")));
-        if (!device.wait(Until.hasObject(By.text(label)), TIMEOUT)) {
-            UiObject2 count = device.findObject(By.text(Pattern.compile("[0-9]+ / [0-9]+")));
-            fail("Expected reader page " + label + "; observed " + (count == null ? "no counter" : count.getText()));
+        if (!device.wait(Until.hasObject(By.desc(label)), TIMEOUT)) {
+            UiObject2 count = device.findObject(By.desc(Pattern.compile("[0-9]+ / [0-9]+")));
+            fail("Expected reader page " + label + "; observed " + (count == null ? "no counter" : count.getContentDescription()));
         }
     }
 
@@ -120,12 +122,13 @@ public class PdfAcceptanceTest {
     @Test public void externalViewJumpFitResumeAndRemove() {
         openView();
         // 点击阅读器页码打开跳转对话框。
-        text("1 / 15").click(); text("跳页").click();
+        get(By.desc("1 / 15")).click(); text("跳转到页码").click();
         get(By.clazz("android.widget.EditText")).setText("12");
         text("跳转").click();
         readerPage("12 / 15");
         get(By.desc("阅读设置")).click();
         text("适合宽度").click();
+        text("完成").click();
         readerPage("12 / 15");
         backToShelf();
         removePrompt();
@@ -211,19 +214,19 @@ public class PdfAcceptanceTest {
         readerPage("1 / 15");
         get(By.desc("搜索")).click();
         get(By.clazz("android.widget.EditText")).setText("12");
-        text("搜索全文").click();
         text("找到 1 处");
-        get(By.textStartsWith("第 12 页 · ")).click();
+        get(By.textStartsWith("第 12 页")).click();
+        text("回到第 1 页");
         readerPage("12 / 15");
         get(By.desc("更多")).click();
-        text("分享、导出与转换").click();
-        text("PDF 文件工具");
+        text("分享或导出").click();
+        text("输出版本");
         text("导出原件").click();
         get(By.pkg(Pattern.compile(".*\\.documentsui")).depth(0));
         device.pressBack();
-        text("PDF 文件工具");
+        text("已取消，未导出文件");
         assertFalse(device.hasObject(By.text("已导出 PDF 原件")));
-        text("关闭").click();
+        get(By.desc("关闭")).click();
         readerPage("12 / 15");
         get(By.desc("返回阅读位置")).click();
         readerPage("1 / 15");

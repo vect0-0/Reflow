@@ -7,8 +7,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,7 +81,7 @@ internal fun sharedLinks(text: String): List<String> =
     val uri = request.uri
     var title by remember { mutableStateOf(request.link?.name ?: request.subject) }
     var source by remember { mutableStateOf("") }
-    var address by remember { mutableStateOf(request.text) }
+    var address by remember { mutableStateOf(sharedLinks(request.text).singleOrNull() ?: request.text) }
     val links = remember(address) { sharedLinks(address) }
     var selected by remember(links) { mutableStateOf(links.singleOrNull()) }
     var ids by remember { mutableStateOf(setOfNotNull(request.topic)) }
@@ -150,32 +153,83 @@ internal fun sharedLinks(text: String): List<String> =
             dismissButton = { TextButton({ job?.cancel() ?: close() }) { Text("取消") } })
         return
     }
-    AlertDialog(onDismissRequest = { if (!busy) close() }, modifier = Modifier.imePadding(),
-        title = {
-            val label = if (request.link != null) "关联本地文件" else if (uri == null) "添加网址" else "添加资料"
-            if (uri == null && request.text.isNotBlank()) {
-                // A shared URL is ready for review; don't let the IME cover the actions.
-                val heading = remember { FocusRequester() }
-                Text(label, Modifier.focusRequester(heading).focusable())
-                LaunchedEffect(request) { heading.requestFocus() }
-            } else Text(label)
-        },
-        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (uri == null) {
-                OutlinedTextField(address, { address = it }, label = { Text("网址或分享文字") }, maxLines = 3, enabled = !busy)
-                if (links.isEmpty()) Text("请输入有效的 HTTP(S) 网址")
+    @Composable fun topicsForm() {
+        TopicChecks(topics, ids, enabled = !busy) { ids = it }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(newTopic, { newTopic = it }, Modifier.weight(1f), singleLine = true,
+                label = { Text("新分类") }, enabled = !busy)
+            TextButton({ create(newTopic.trim()) { ids = ids + it.id; newTopic = "" } },
+                enabled = newTopic.isNotBlank() && !busy) { Text("新建") }
+        }
+    }
+    if (uri == null) {
+        var choosing by remember { mutableStateOf(false) }
+        val focus = LocalFocusManager.current
+        UiSheet("添加网址",close, "取消添加网址", dismissible = !busy, footer = {
+            Button({ save(false,saveOffline) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .semantics { contentDescription = "确认收集" }, shape = RoundedCornerShape(8.dp),
+                enabled = !busy && selected != null) {
+                Text(if (saveOffline) "保存离线" else "保存链接")
+            }
+        }) {
+            val colors = MaterialTheme.colorScheme
+            val fieldColors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = colors.onSurface.copy(alpha = .025f),
+                unfocusedBorderColor = colors.onSurface.copy(alpha = .15f))
+            val finishInput = KeyboardActions(onDone = { focus.clearFocus() })
+            Text("网址",Modifier.padding(vertical = 8.dp),style = MaterialTheme.typography.labelLarge,
+                color = colors.onSurfaceVariant)
+            OutlinedTextField(address, { address = it; error = null }, Modifier.fillMaxWidth(),
+                maxLines = 3, enabled = !busy, shape = RoundedCornerShape(8.dp), colors = fieldColors,
+                placeholder = { Text("网址或分享文字") }, leadingIcon = { Glyph(R.drawable.lc_link_2) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = finishInput)
+            if (links.isEmpty() && address.isNotBlank()) Text("请输入有效的 HTTP(S) 网址",color = colors.error)
+            if (links.size > 1 || selected != address.trim()) {
                 links.forEach { url ->
-                    Row(Modifier.fillMaxWidth().clickable(enabled = !busy && links.size > 1) { selected = url },
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !busy) { selected = url },
                         verticalAlignment = Alignment.CenterVertically) {
                         if (links.size > 1) RadioButton(selected == url, { selected = url }, enabled = !busy)
-                        Text(URI(url).host + (if (saveOffline) " · 离线保存" else " · 仅链接") + "\n" + url,
-                            maxLines = 4, style = MaterialTheme.typography.bodySmall)
+                        Text(url,style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
-            if (uri != null && source.isNotBlank()) Text("格式 · " + source.substringAfterLast('.', "自动识别").uppercase())
+            Text("显示名",Modifier.padding(top = 16.dp,bottom = 8.dp),
+                style = MaterialTheme.typography.labelLarge,color = colors.onSurfaceVariant)
+            OutlinedTextField(title, { title = it; error = null }, Modifier.fillMaxWidth(), singleLine = true,
+                enabled = !busy, shape = RoundedCornerShape(8.dp), colors = fieldColors,
+                placeholder = { Text(selected?.let { URI(it).host } ?: "显示名") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = finishInput)
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = !busy) {
+                focus.clearFocus()
+                choosing = !choosing
+            }, verticalAlignment = Alignment.CenterVertically) {
+                CompositionLocalProvider(LocalContentColor provides colors.primary) { Glyph(R.drawable.lc_folder_open) }
+                Text("分类",Modifier.padding(horizontal = 12.dp))
+                Text(topics.filter { it.id in ids }.joinToString("、") { it.name }.ifBlank { "未分类" },
+                    Modifier.weight(1f), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                Glyph(if (choosing) R.drawable.lc_x else R.drawable.lc_chevron_right)
+            }
+            if (choosing) topicsForm()
+            HorizontalDivider()
+            Text("保存方式",Modifier.padding(top = 16.dp,bottom = 8.dp),
+                style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+            UiSegments(listOf("仅保存链接","保存离线"), if (saveOffline) 1 else 0) {
+                if (!busy) { saveOffline = it == 1; focus.clearFocus() }
+            }
+            Text(if (saveOffline) "确认后下载网页内容，下载失败仍保留链接。" else "仅记录网址，不下载网页内容。",
+                Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall,color = colors.onSurfaceVariant)
+            error?.let { Text(it, color = colors.error) }
+            if (busy) LinearProgressIndicator()
+        }
+        return
+    }
+    AlertDialog(onDismissRequest = { if (!busy) close() }, modifier = Modifier.imePadding(),
+        title = { Text(if (request.link != null) "关联本地文件" else "添加资料") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (source.isNotBlank()) Text("格式 · " + source.substringAfterLast('.', "自动识别").uppercase())
             OutlinedTextField(title, { title = it }, label = { Text("显示名") }, singleLine = true, enabled = !busy)
-            if (uri != null && source.substringAfterLast('.').lowercase() in listOf("txt","md","markdown")) {
+            if (source.substringAfterLast('.').lowercase() in listOf("txt","md","markdown")) {
                 Row(Modifier.horizontalScroll(rememberScrollState())) { listOf("UTF-8", "GB18030", "UTF-16LE", "UTF-16BE").forEach { name ->
                     FilterChip(encoding == name, { encoding = name }, { Text(name) }, enabled = !busy)
                 } }
@@ -188,34 +242,12 @@ internal fun sharedLinks(text: String): List<String> =
                 Text(preview, maxLines = 5)
             }
             Text("分类", style = MaterialTheme.typography.titleSmall)
-            TopicChecks(topics, ids, enabled = !busy) { ids = it }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(newTopic, { newTopic = it }, Modifier.weight(1f), singleLine = true,
-                    label = { Text("新分类") }, enabled = !busy)
-                TextButton({ create(newTopic.trim()) { ids = ids + it.id; newTopic = "" } },
-                    enabled = newTopic.isNotBlank() && !busy) { Text("新建") }
-            }
-            if (uri == null) {
-                Text("保存方式", style = MaterialTheme.typography.titleSmall)
-                listOf(false to "仅保存链接", true to "下载离线副本").forEach { (download, label) ->
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                        .clickable(enabled = !busy) { saveOffline = download },
-                        verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(saveOffline == download, { saveOffline = download }, enabled = !busy)
-                        Text(label)
-                    }
-                }
-            }
+            topicsForm()
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (busy) LinearProgressIndicator()
         } },
-        confirmButton = { Button({ save(false, uri == null && saveOffline) }, Modifier.semantics { contentDescription = "确认收集" }, enabled = !busy && (uri != null || selected != null)) {
-            Text(when {
-                request.link != null -> "确认关联"
-                uri != null -> "存到书架"
-                saveOffline -> "保存离线"
-                else -> "保存链接"
-            })
+        confirmButton = { Button({ save(false) }, Modifier.semantics { contentDescription = "确认收集" }, enabled = !busy) {
+            Text(if (request.link != null) "确认关联" else "存到书架")
         } },
         dismissButton = { TextButton({ job?.cancel() ?: close() }) { Text("取消") } })
     conflict?.let { book ->

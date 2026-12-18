@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentResolver
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -12,6 +13,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -20,6 +24,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -44,6 +53,16 @@ private fun sourceLine(book: Book, note: PersonalNote): String {
         else -> "第 "+note.page+" 段"
     }
     return "$title · $location"
+}
+
+internal fun noteClipboard(book: Book, note: PersonalNote, sourced: Boolean): String? {
+    if (book.encrypted || book.format == BookFormat.LINK || note.bookId != book.id) return null
+    if (!sourced) return note.body.takeIf { it.isNotBlank() }
+    return buildString {
+        if (note.body.isNotBlank()) appendLine("个人笔记：" + cleanUrls(note.body))
+        if (note.quote.isNotBlank()) appendLine("引文：" + cleanUrls(note.quote))
+        append("出处：" + sourceLine(book, note))
+    }
 }
 
 // One writer per visible editor. Never cancel an in-progress transaction: the next edit
@@ -146,20 +165,21 @@ private class EditorState : ViewModel() {
         it != SheetValue.Hidden || draft.done
     })
     ModalBottomSheet(onDismissRequest = draft::finish, sheetState = sheet) {
-        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 18.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 20.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("个人笔记", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = draft::finish, enabled = !draft.leaving) {
                     Text(if (draft.failure != null && draft.text.isNotBlank()) "重试" else "完成")
                 }
             }
-            Column(Modifier.weight(1f, false).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f, false).verticalScroll(rememberScrollState()).padding(top = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(sourceLine(book,initial), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (initial.quote.isNotBlank()) Quote(initial.quote)
-                OutlinedTextField(draft.text, draft::change, Modifier.fillMaxWidth(),
-                    label = { Text("我的想法") }, minLines = 3, maxLines = 7, readOnly = draft.leaving)
+                OutlinedTextField(draft.text, draft::change, Modifier.fillMaxWidth().semantics { contentDescription = "我的想法" },
+                    placeholder = { Text("我的想法") }, minLines = 4, maxLines = 7, readOnly = draft.leaving,
+                    shape = RoundedCornerShape(8.dp))
                 val status = draft.failure ?: when {
                     draft.writing -> "保存中"
                     draft.text.isBlank() && draft.saved.version > 0 -> "原笔记已保留"
@@ -167,9 +187,15 @@ private class EditorState : ViewModel() {
                     draft.text != draft.saved.body -> "保存中"
                     else -> "已存本机"
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 36.dp),verticalAlignment = Alignment.CenterVertically) {
+                    if (status == "已存本机") {
+                        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+                            Glyph(R.drawable.lc_check)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                    }
                     Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                        color = if (draft.failure == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+                        color = if (draft.failure == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                     if (draft.failure != null) TextButton(onClick = draft::discard) { Text("放弃修改") }
                 }
             }
@@ -196,53 +222,70 @@ private class EditorState : ViewModel() {
     var deleting by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val source = sourceLine(book,note)
-    fun copy(value: String) {
-        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("个人笔记",value))
+    fun copy(sourced: Boolean) {
+        menu = false
+        val value = noteClipboard(book,note,sourced) ?: return
+        val label = if (sourced) "含出处的摘录" else "个人想法"
+        try {
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label,value))
+            if (android.os.Build.VERSION.SDK_INT < 33)
+                Toast.makeText(context,"已复制" + label,Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) { Toast.makeText(context,"复制失败，请重试",Toast.LENGTH_SHORT).show() }
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 10.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp)) {
         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(
             enabled = !note.highlight || note.page != null
         ) {
             if (note.highlight) onReference(note) else editing = true
-        }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        }.padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (note.body.isNotBlank()) Text(note.body, style = MaterialTheme.typography.titleMedium,
                 maxLines = 5, overflow = TextOverflow.Ellipsis)
             if (note.quote.isNotBlank()) Quote(note.quote, primary = note.body.isBlank())
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(source, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (note.body.isNotBlank()) Action(R.drawable.lc_copy, "复制笔记正文") { copy(note.body) }
+            if (note.page != null) {
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+                    Row(Modifier.weight(1f).heightIn(min = 48.dp).semantics { contentDescription = "查看原文" }
+                        .clickable { onReference(note) }, verticalAlignment = Alignment.CenterVertically) {
+                        Text(source, Modifier.weight(1f,false), style = MaterialTheme.typography.labelLarge,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Glyph(R.drawable.lc_chevron_right)
+                    }
+                }
+            } else Text(source,Modifier.weight(1f),style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
             Box {
                 Action(R.drawable.lc_ellipsis_vertical, "笔记操作") { menu = true }
                 DropdownMenu(menu,{ menu = false }) {
-                    DropdownMenuItem({ Text("复制含出处的摘录") }, {
-                        menu = false
-                        copy(buildString {
-                            if (note.body.isNotBlank()) appendLine("个人笔记："+note.body)
-                            if (note.quote.isNotBlank()) appendLine("引文："+note.quote)
-                            append("出处："+source)
-                        })
-                    })
-                    DropdownMenuItem({ Text(if (note.highlight) "取消高亮" else "删除笔记") }, {
-                        menu = false
-                        remove = true
-                    })
+                    if (!note.highlight) DropdownMenuItem({ Text("编辑想法") }, { menu = false; editing = true },
+                        leadingIcon = { Glyph(R.drawable.lc_pencil_line) })
+                    if (note.body.isNotBlank()) DropdownMenuItem({ Text("复制个人想法") }, { copy(false) },
+                        leadingIcon = { Glyph(R.drawable.lc_copy) })
+                    DropdownMenuItem({ Text("复制含出处的摘录") }, { copy(true) },
+                        leadingIcon = { Glyph(R.drawable.lc_text_quote) })
+                    HorizontalDivider()
+                    DropdownMenuItem({ Text(if (note.highlight) "移除高亮" else "删除笔记") }, {
+                        menu = false; remove = true
+                    }, leadingIcon = { Glyph(R.drawable.lc_x) }, colors = MenuDefaults.itemColors(
+                        textColor = MaterialTheme.colorScheme.error, leadingIconColor = MaterialTheme.colorScheme.error))
                 }
             }
         }
-        if (note.page != null) TextButton({ onReference(note) }, Modifier.align(Alignment.End)) { Text("查看原文") }
-        else Text(if (book.format == BookFormat.PDF) "原页已移除" else "原文已更新，无法准确定位",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    HorizontalDivider()
+    HorizontalDivider(Modifier.padding(horizontal = 20.dp))
     if (editing) NoteEditor(book,library,note) {
         editing = false
         refresh()
     }
     if (remove) AlertDialog(onDismissRequest = { if (!deleting) remove = false },
-        title = { Text(if (note.highlight) "取消这条高亮？" else "删除这条笔记？") },
-        text = { Text(if (failed) "删除失败，请重试" else source) },
+        title = { Text(if (note.highlight) "移除这条高亮？" else "删除这条笔记？") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(source)
+                Quote(note.body.ifBlank { note.quote })
+                if (failed) Text("操作失败，请重试",color = MaterialTheme.colorScheme.error)
+            }
+        },
         confirmButton = {
             TextButton(enabled = !deleting,onClick = {
                 deleting = true
@@ -255,7 +298,7 @@ private class EditorState : ViewModel() {
                     catch (_: Exception) { failed = true }
                     finally { deleting = false }
                 }
-            }) { Text("确认删除") }
+            }) { Text(if (note.highlight) "移除高亮" else "删除笔记",color = MaterialTheme.colorScheme.error) }
         }, dismissButton = { TextButton({ remove = false },enabled = !deleting) { Text("取消") } })
 }
 
@@ -329,56 +372,104 @@ internal fun writeMarkdown(output: java.io.OutputStream, preview: List<String>) 
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+internal fun countNotes(filter: NoteFilter, notes: Map<String,List<PersonalNote>>, books: List<Book>,
+    topics: List<Topic>, term: String): Int {
+    val matched = topics.filter { it.name.contains(term,true) }.mapTo(HashSet()) { it.id }
+    return books.sumOf { book ->
+        if (book.encrypted || book.format == BookFormat.LINK) return@sumOf 0
+        val any = term.isEmpty() || book.name.contains(term,true) || book.topicIds.any { it in matched }
+        notes[book.id].orEmpty().count { note ->
+            filter.accepts(book,note) && (any || note.body.contains(term,true) || note.quote.contains(term,true))
+        }
+    }
+}
+
 @Composable internal fun NoteFilterSheet(
-    current: NoteFilter, topics: List<Topic>, books: List<Book>, close: () -> Unit, apply: (NoteFilter) -> Unit
+    current: NoteFilter, topics: List<Topic>, books: List<Book>, close: () -> Unit,
+    notes: Map<String,List<PersonalNote>>? = null, term: String = "", apply: (NoteFilter) -> Unit
 ) {
     var draft by remember { mutableStateOf(current) }
-    val available = remember(books) { books.filter { !it.encrypted && it.format != BookFormat.LINK } }
-    ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("筛选笔记", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                Action(R.drawable.lc_x, "关闭筛选", close)
+    var query by remember { mutableStateOf("") }
+    val focus = LocalFocusManager.current
+    val count by key(draft, term) {
+        produceState<Int?>(null, notes, books, topics) {
+            val selected = draft
+            value = notes?.let { withContext(Dispatchers.Default) { countNotes(selected,it,books,topics,term) } }
+        }
+    }
+    val available = remember(books,query) {
+        books.filter { !it.encrypted && it.format != BookFormat.LINK && it.name.contains(query.trim(),true) }
+    }
+    val groups = remember(topics,query) { topics.filter { it.name.contains(query.trim(),true) } }
+    UiSheet("筛选笔记", close, "关闭筛选", scroll = false, footer = {
+
+        Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FilledTonalButton({ draft = NoteFilter(); query = "" }, shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.heightIn(min = 48.dp)) { Text("重置") }
+            Button({ apply(draft) }, Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) {
+                Text(if (count == null) "应用" else "查看 $count 条笔记")
             }
-            LazyColumn(Modifier.weight(1f, fill = false)) {
-                item {
-                    Text("类型", style = MaterialTheme.typography.titleSmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        NoteKind.entries.forEach { kind ->
-                            FilterChip(selected = draft.kind == kind, onClick = { draft = draft.copy(kind = kind) },
-                                label = { Text(kind.label) })
-                        }
-                    }
-                    Text("来源", style = MaterialTheme.typography.titleSmall)
-                    SourceChoice("所有来源", draft.topicId == null && draft.bookId == null) {
-                        draft = NoteFilter(kind = draft.kind)
-                    }
+        }
+    }) {
+        LazyColumn(Modifier.weight(1f,fill = false)) {
+            item {
+                FieldTitle("类型")
+                UiSegments(listOf("全部","个人笔记","仅高亮"), draft.kind.ordinal) {
+                    focus.clearFocus()
+                    draft = draft.copy(kind = NoteKind.entries[it])
                 }
-                items(topics, key = { "t:" + it.id }) { topic ->
-                    SourceChoice("分类 · " + topic.name, draft.topicId == topic.id) {
-                        draft = NoteFilter(topicId = topic.id, kind = draft.kind)
-                    }
+                FieldTitle("来源")
+                OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp), placeholder = { Text("查找分类或资料") },
+                    leadingIcon = { Glyph(R.drawable.lc_search) }, singleLine = true,
+                    trailingIcon = if (query.isEmpty()) null else {
+                        { Action(R.drawable.lc_x, "清除来源搜索") { query = "" } }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }))
+                if (query.isBlank()) SourceChoice("全部来源", draft.topicId == null && draft.bookId == null) {
+                    draft = NoteFilter(kind = draft.kind)
                 }
-                items(available, key = { "b:" + it.id }) { book ->
-                    SourceChoice("资料 · " + book.name, draft.bookId == book.id) {
-                        draft = NoteFilter(bookId = book.id, kind = draft.kind)
-                    }
+                if (query.isNotBlank() && groups.isEmpty() && available.isEmpty()) {
+                    Text("无匹配来源", Modifier.padding(vertical = 12.dp))
                 }
             }
-            Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton({ draft = NoteFilter() }) { Text("重置") }
-                Button({ apply(draft) }, Modifier.weight(1f)) { Text("应用") }
+            items(groups, key = { "t:" + it.id }) { topic ->
+                SourceChoice(topic.name, draft.topicId == topic.id, R.drawable.lc_folder_open, "分类 · " + topic.name) {
+                    draft = NoteFilter(topicId = topic.id, kind = draft.kind)
+                }
+            }
+            items(available, key = { "b:" + it.id }) { book ->
+                SourceChoice(book.name, draft.bookId == book.id, when (book.format) {
+                    BookFormat.MARKDOWN -> R.drawable.lc_file_code
+                    BookFormat.WEB -> R.drawable.lc_globe
+                    BookFormat.TXT -> R.drawable.lc_scroll_text
+                    else -> R.drawable.lc_file_text
+                }, "资料 · " + book.name) {
+                    draft = NoteFilter(bookId = book.id, kind = draft.kind)
+                }
             }
         }
     }
 }
 
-@Composable private fun SourceChoice(label: String, active: Boolean, choose: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = choose),
-        verticalAlignment = Alignment.CenterVertically) {
+@Composable private fun FieldTitle(title: String) {
+    Text(title, Modifier.padding(top = 14.dp,bottom = 8.dp), style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable private fun SourceChoice(label: String, active: Boolean, icon: Int? = null,
+    description: String = label, choose: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).semantics { contentDescription = description }
+        .clickable(onClick = choose), verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) {
+            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) { Glyph(icon) }
+            Spacer(Modifier.width(12.dp))
+        }
+        Text(label, Modifier.weight(1f), maxLines = 3, overflow = TextOverflow.Ellipsis,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
         RadioButton(active, choose)
-        Text(label)
     }
 }
 
@@ -388,11 +479,21 @@ internal class ExportState : ViewModel() {
     var status by mutableStateOf<String?>(null)
     var preparing by mutableStateOf(false)
     var range by mutableStateOf("")
+    var firstSource by mutableStateOf("")
+    var firstQuote by mutableStateOf("")
+    var firstThought by mutableStateOf("")
     fun prepare(notes: List<PersonalNote>, books: List<Book>, description: String) {
         if (preparing || snapshot != null) return
-        range = description
+        range = cleanUrls(description)
         preparing = true
         viewModelScope.launch {
+            val permitted = books.filter { !it.encrypted && it.format != BookFormat.LINK }.associateBy { it.id }
+            val first = notes.firstOrNull { it.version > 0 && it.bookId in permitted }
+            if (first != null) {
+                firstSource = sourceLine(permitted.getValue(first.bookId),first)
+                firstQuote = cleanUrls(first.quote)
+                firstThought = cleanUrls(first.body)
+            }
             snapshot = withContext(Dispatchers.Default) { markdownNotes(notes,books) }
             preparing = false
         }
@@ -416,46 +517,80 @@ internal class ExportState : ViewModel() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun ExportNotes(state: ExportState) {
     val resolver = LocalContext.current.applicationContext.contentResolver
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) {
         state.export(resolver,it)
     }
     val preview = state.snapshot
+    var expanded by rememberSaveable { mutableStateOf(false) }
     val dismiss = {
         if (!state.writing && !state.preparing) {
             state.snapshot = null
             state.status = null
             state.range = ""
+            state.firstSource = ""
+            state.firstQuote = ""
+            state.firstThought = ""
         }
     }
-    Dialog(onDismissRequest = dismiss) {
-        Surface(shape = MaterialTheme.shapes.large) {
-            Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("导出笔记",Modifier.weight(1f),style = MaterialTheme.typography.titleLarge)
-                    Action(R.drawable.lc_x, "关闭导出",dismiss)
-                }
-                if (preview == null) LinearProgressIndicator()
-                else {
-                    Text("去重后 "+preview.size+" 条 · Markdown 明文",style = MaterialTheme.typography.labelLarge)
-                    LazyColumn(Modifier.weight(1f,false)) {
-                        item {
-                            Text("范围：" + state.range, Modifier.padding(bottom = 12.dp),
-                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        items(preview) { text -> Text(text,style = MaterialTheme.typography.bodyMedium) }
-                    }
-                    state.status?.let { Text(it) }
-                    Button(onClick = {
-                        state.status = null
-                        try { create.launch("阅构笔记.md") }
-                        catch (_: Exception) { state.status = "未找到可用的文档选择器" }
-                    },Modifier.fillMaxWidth(), enabled = preview.isNotEmpty() && !state.writing) {
-                        Text(if (state.writing) "导出中" else "选择保存位置")
-                    }
+    UiSheet("导出笔记", dismiss, "关闭导出", scroll = false, dismissible = !state.writing && !state.preparing,
+        footer = {
+            Column {
+                state.status?.let { Text(it,Modifier.padding(bottom = 8.dp)) }
+                Button(onClick = {
+                    state.status = null
+                    try { create.launch("阅构笔记.md") }
+                    catch (_: Exception) { state.status = "未找到可用的文档选择器" }
+                },Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp),
+                    enabled = !preview.isNullOrEmpty() && !state.writing) {
+                    Text(if (state.writing) "导出中" else "选择保存位置")
                 }
             }
+        }) {
+        if (preview == null) LinearProgressIndicator()
+        else LazyColumn(Modifier.weight(1f,false), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                FieldTitle("导出范围")
+                FlowRow(Modifier.semantics { contentDescription = "范围：" + state.range },
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    state.range.split(" / ").forEach { label ->
+                        Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                            Row(Modifier.padding(horizontal = 8.dp,vertical = 6.dp),verticalAlignment = Alignment.CenterVertically) {
+                                Glyph(R.drawable.lc_check)
+                                Text(label, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().padding(vertical = 16.dp).semantics {
+                    contentDescription = "去重后 " + preview.size + " 条 · Markdown 明文"
+                }, verticalAlignment = Alignment.CenterVertically) {
+                    Text("去重后 " + preview.size + " 条", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text("Markdown 明文", Modifier.weight(1f,false), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                HorizontalDivider()
+                FieldTitle("内容预览")
+            }
+            if (!expanded) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (preview.isEmpty()) Text("当前范围没有可导出的笔记")
+                        else {
+                            Text(state.firstSource,style = MaterialTheme.typography.titleSmall)
+                            if (state.firstQuote.isNotBlank()) Quote(state.firstQuote)
+                            if (state.firstThought.isNotBlank()) Text(state.firstThought, maxLines = 4,
+                                overflow = TextOverflow.Ellipsis)
+                            TextButton({ expanded = true }) {
+                                Text(if (preview.size > 1) "另有 " + (preview.size - 1) + " 条笔记 · 查看全部" else "查看 Markdown")
+                            }
+                        }
+                    }
+                }
+            } else items(preview) { text -> Text(text,style = MaterialTheme.typography.bodyMedium) }
         }
     }
 }

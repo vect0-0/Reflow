@@ -15,7 +15,12 @@ internal data class Draft(val selection: ContentSelection, val id: String? = nul
 /** Back-stack entry owns edits. Neither document content nor draft strings enter a Bundle. */
 internal class PreparedPdf(val workspace: PdfWorkspace, val position: PdfPosition?)
 
-internal class PdfReadingState(private val library: Library, private val book: Book, initial: PersonalNote?, prepared: PreparedPdf? = null) : ViewModel() {
+internal class PdfReadingState(private val library: Library, private val book: Book, initial: PersonalNote?,
+                               prepared: PreparedPdf? = null, val initialTool: String = "") : ViewModel() {
+    val toolsOnly get() = initialTool.isNotBlank()
+    var openingTool by mutableStateOf(toolsOnly)
+    var searchTerm by mutableStateOf("")
+    var resumeOutput by mutableStateOf<String?>(null)
     var workspace by mutableStateOf<PdfWorkspace?>(null)
         private set
     var error by mutableStateOf<String?>(null)
@@ -84,6 +89,7 @@ internal class PdfReadingState(private val library: Library, private val book: B
     }
 
     fun progress() {
+        if (toolsOnly) return
         val work = workspace ?: return
         val view = viewport ?: return
         if (!painted || saving.value || work.source.readOnlyOriginal || work.preview != null ||

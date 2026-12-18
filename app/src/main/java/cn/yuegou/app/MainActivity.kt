@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbox) {
+internal fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbox) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val nav = rememberNavController()
@@ -186,8 +186,9 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
         task?.start()
     }
     var pendingPassword by remember { mutableStateOf<Pair<Uri?,String?>?>(null) }
+    var pendingTool by remember { mutableStateOf("") }
     var badPassword by remember { mutableStateOf(false) }
-    fun open(uri: Uri?, id: String?, password: CharArray? = null, note: PersonalNote? = null) = runTask {
+    fun open(uri: Uri?, id: String?, password: CharArray? = null, note: PersonalNote? = null, tool: String = "") = runTask {
         ReaderPerf.mark("dispatch")
         val generation = authorization.get()
         val openJob = currentCoroutineContext().job
@@ -197,7 +198,7 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
             if (uri != null) library.collect(uri, password, protectedSession = pendingSession)
             else runInterruptible { library.reopen(requireNotNull(id), password, protectedSession = pendingSession) }
         } }
-        catch (e: cn.yuegou.storage.PdfPasswordException) { badPassword = e.wrongPassword; pendingPassword = uri to id; return@runTask }
+        catch (e: cn.yuegou.storage.PdfPasswordException) { badPassword = e.wrongPassword; pendingTool = tool; pendingPassword = uri to id; return@runTask }
         if (book.encrypted) ReaderPerf.mark("unlock_done")
         pendingPassword = null
         // Reopening can repair text blocks and remap or invalidate the selected note.
@@ -220,7 +221,7 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
         changedReaders.add(book.id)
         // Only an accepted open may change the lookup target; a second tap can be ignored by runTask.
         incoming.note = reference
-        val mode = if (reference != null) "lookup" else "normal"
+        val mode = if (reference != null) "lookup" else tool.ifEmpty { "normal" }
         nav.navigate("read/${book.id}/$mode") { popUpTo("shelf") }
         clearSession()
         if (book.encrypted) {
@@ -316,6 +317,15 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                             },
                             addLink = { incoming.collecting = it },
                             open = { open(null, it.id) },
+                            openTool = { book, tool -> open(null, book.id, tool = tool) },
+                            creatingTopic = task != null,
+                            createTopic = { text, done ->
+                                runTask("正在新建分类", false) {
+                                    val topic = withContext(Dispatchers.IO) { library.addTopic(text) }
+                                    refreshBooks()
+                                    done(topic)
+                                }
+                            },
                             remove = ::removeBook,
                             favorite = { id, enabled -> mutate { library.setFavorite(id, enabled) } },
                         )
@@ -329,7 +339,9 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                             nav.popBackStack()
                         }
                     }
-                    val lookup = entry.arguments?.getString("mode") == "lookup"
+                    val mode = entry.arguments?.getString("mode")
+                    val lookup = mode == "lookup"
+                    val tool = mode?.takeIf { it in setOf("workshop", "tools", "file") }.orEmpty()
                     val ref = remember(entry.id) { incoming.note.takeIf { lookup } }
                     if (lookup && ref == null) {
                         LaunchedEffect(Unit) { leave() }
@@ -343,12 +355,12 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                             if (guard == null) leaveGuards.remove(entry.id) else leaveGuards[entry.id] = guard
                             Unit
                         } }
-                        if (book.format == BookFormat.PDF) Reader(book, library, null, registerLeaveGuard = register, reference = ref, prepared = prepared, protectedSession = protectedSession) { leave() }
+                        if (book.format == BookFormat.PDF) Reader(book, library, null, registerLeaveGuard = register, reference = ref, prepared = prepared, protectedSession = protectedSession, initialTool = tool) { leave() }
                         else Box(Modifier.fillMaxSize().windowInsetsPadding(
                             WindowInsets.systemBars.union(WindowInsets.displayCutout)
                         )) { TextReader(book, library, ref, register) { leave() } }
                     }
-                    else if (book?.encrypted == true) LaunchedEffect(id) { if (nav.currentBackStackEntry?.id == entry.id) { leave(); open(null,id) } }
+                    else if (book?.encrypted == true) LaunchedEffect(id) { if (nav.currentBackStackEntry?.id == entry.id) { leave(); open(null,id,tool=tool) } }
                     else if (loaded) LaunchedEffect(id) { leave() }
                 }
             }
@@ -378,7 +390,7 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
         }
         pendingPassword?.let { request ->
             var input by remember(request) { mutableStateOf("") }
-            AlertDialog(onDismissRequest = { pendingPassword = null }, title = { Text(if (badPassword) "密码不正确，请重试" else "输入 PDF 打开密码") }, text = { OutlinedTextField(input,{input=it},singleLine=true, visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password)) }, confirmButton = { TextButton(onClick={ val chars=input.toCharArray(); input=""; pendingPassword=null; open(request.first,request.second,chars) }) { Text("打开") } }, dismissButton={ TextButton(onClick={pendingPassword=null}) {Text("取消")} })
+            AlertDialog(onDismissRequest = { pendingPassword = null }, title = { Text(if (badPassword) "密码不正确，请重试" else "输入 PDF 打开密码") }, text = { OutlinedTextField(input,{input=it},singleLine=true, visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Password)) }, confirmButton = { TextButton(onClick={ val chars=input.toCharArray(); input=""; pendingPassword=null; open(request.first,request.second,chars,tool=pendingTool) }) { Text("打开") } }, dismissButton={ TextButton(onClick={pendingPassword=null}) {Text("取消")} })
         }
         // Fast local opens should not create a second window just before the first frame.
         var visibleTask by remember { mutableStateOf<Job?>(null) }

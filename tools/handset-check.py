@@ -39,9 +39,13 @@ def find(predicate):
     raise AssertionError('未找到预期的阅构控件')
 
 
-def tap(n):
+def tap(n, hold=False):
     x, y, r, b = map(int, re.findall(r'\d+', n.get('bounds')))
-    shell('input', 'tap', str((x+r)//2), str((y+b)//2))
+    px, py = str((x+r)//2), str((y+b)//2)
+    if hold:
+        shell('input', 'swipe', px, py, px, py, '800')
+    else:
+        shell('input', 'tap', px, py)
     time.sleep(.2)
 
 
@@ -49,33 +53,58 @@ def label(text):
     return find(lambda n: n.get('text') == text)
 
 
+def action(text):
+    return find(lambda n: n.get('content-desc') == text)
+
+
+def show_tools(expected=None):
+    current = nodes()
+    if not any(n.get('content-desc') == '阅读设置' for n in current):
+        # A blank margin tap on this dedicated fixture reveals the immersive controls.
+        reader = max(current, key=lambda n: area(n))
+        x, y, r, b = map(int, re.findall(r'\d+', reader.get('bounds')))
+        shell('input', 'tap', str(x + (r-x)*4//5), str((y+b)//2))
+    label(fixture)
+    return find(lambda n: (n.get('content-desc') == expected if expected
+                           else re.fullmatch(r'\d+ / 15', n.get('content-desc', ''))))
+
+
+def area(n):
+    x, y, r, b = map(int, re.findall(r'\d+', n.get('bounds')))
+    return (r-x)*(b-y)
+
+
 shell('am', 'start', '-W', '-n', package+'/.MainActivity', '-a', 'android.intent.action.VIEW', '-d', 'content://cn.yuegou.app.acceptance.documents/document/fifteen-pages', '-t', 'application/pdf')
-label(fixture)
-tap(find(lambda n: re.fullmatch(r'\d+ / 15', n.get('text', ''))))
+tap(show_tools())
+tap(label('跳转到页码'))
 tap(find(lambda n: n.get('class') == 'android.widget.EditText'))
 shell('input', 'keyevent', 'KEYCODE_1', 'KEYCODE_2')
 tap(label('跳转'))
-label('12 / 15')
+show_tools('12 / 15')
+tap(action('阅读设置'))
 tap(label('适合宽度'))
-label('12 / 15')
-tap(label('返回书架'))
-tap(label(fixture))
-label('12 / 15')
+tap(label('完成'))
+show_tools('12 / 15')
+tap(action('返回书架'))
+tap(action('继续阅读：' + fixture))
+
+
 def removal_prompt():
-    tap(label('返回书架'))
+    show_tools('12 / 15')
+    tap(action('返回书架'))
     # 仅选取以夹具文件名标识的菜单，确认弹窗再核对文件名。
-    label(fixture)
-    tap(find(lambda n: n.get('content-desc') == f'更多操作：{fixture}'))
+    tap(action('继续阅读：' + fixture), hold=True)
     tap(label('从书架移除'))
-    label(f'将移除《{fixture}》的本地副本、已保存的修改、阅读进度、书签和批注。这些记录不能从原件恢复；来源 PDF 不会被删除。')
+    label('从书架移除？')
+    label(fixture)
+    label('来源文件和独立导出的文件会保留。')
 
 
 removal_prompt()
 tap(label('取消'))
-tap(label(fixture))
-label('12 / 15')
+tap(action('继续阅读：' + fixture))
 removal_prompt()
-tap(label('移除'))
-label('打开 PDF')
+tap(label('确认移除'))
+action('添加资料')
 assert not any(n.get('text') == fixture for n in nodes())
 print('PASS: 外部打开 → 第 12 页 → 适合宽度 → 续读 → 取消移除保留进度 → 确认移除测试书')

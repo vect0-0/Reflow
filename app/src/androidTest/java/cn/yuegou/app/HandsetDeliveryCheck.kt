@@ -19,6 +19,8 @@ internal class HandsetDeliveryContext(base: Context) : ContextWrapper(base) {
     override fun getFilesDir() = files
     override fun getCacheDir() = root
     override fun getDataDir() = root
+    override fun getSharedPreferences(name: String, mode: Int) =
+        super.getSharedPreferences("${root.name}-$name", mode)
     override fun getDatabasePath(name: String): File {
         check(name == "library.db" && database.canonicalFile == database)
         return database

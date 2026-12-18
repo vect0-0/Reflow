@@ -72,6 +72,10 @@ class ReaderOverlayTest {
                 node(By.desc("返回书架"))
                 node(By.desc("更多"))
                 node(By.desc("阅读设置"))
+                node(By.desc("添加第 1 页书签").enabled(true)).click()
+                node(By.text("第 1 页已加入书签"))
+                node(By.text("撤销")).click()
+                node(By.desc("添加第 1 页书签").enabled(true))
                 repeat(2) {
                     node(By.desc("添加第 1 页书签").enabled(true)).click()
                     node(By.desc("取消第 1 页书签").enabled(true)).click()
@@ -92,8 +96,10 @@ class ReaderOverlayTest {
                 val input = By.clazz("android.widget.EditText").text("overlay-test-no-match-" + id)
                 node(input)
                 assertFalse("Search input disappeared during idle timeout", device.wait(Until.gone(input), 3600))
-                node(By.text("搜索全文")).click()
                 node(By.text("找到 0 处"))
+                node(By.desc("清除搜索")).click()
+                node(By.text("取消")).click()
+                assertTrue(device.wait(Until.gone(field), 3000))
             }
         } finally {
             val library = Library(ctx)

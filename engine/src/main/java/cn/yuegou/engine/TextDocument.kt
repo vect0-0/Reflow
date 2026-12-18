@@ -1,21 +1,79 @@
 package cn.yuegou.engine
 
 import org.commonmark.node.Code
+import org.commonmark.node.CustomNode
 import org.commonmark.node.Emphasis
-import org.commonmark.node.Heading
 import org.commonmark.node.Image
 import org.commonmark.node.Link
 import org.commonmark.node.ListItem
 import org.commonmark.node.Node
+import org.commonmark.node.Nodes
+import org.commonmark.node.SourceSpans
 import org.commonmark.node.StrongEmphasis
+import org.commonmark.node.Text
 import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
+import org.commonmark.parser.beta.InlineContentParser
+import org.commonmark.parser.beta.InlineContentParserFactory
+import org.commonmark.parser.beta.ParsedInline
+import org.commonmark.parser.delimiter.DelimiterProcessor
+import org.commonmark.parser.delimiter.DelimiterRun
 
 /** Page is the original LF-normalized source line. All offsets are UTF-16, end exclusive. */
 data class TextLocation(val page: Int, val start: Int = 0, val end: Int = start, val endPage: Int = page)
 
 data class InlineMark(val start: Int, val end: Int, val kind: Kind, val url: String? = null) {
-    enum class Kind { BOLD, ITALIC, CODE, IMAGE, LINK, MATH }
+    enum class Kind { BOLD, ITALIC, CODE, IMAGE, LINK, MATH, STRIKE }
+}
+
+private class MathSpan : CustomNode()
+private class StrikeSpan : CustomNode()
+
+// Parse in CommonMark's token stream: backticks and escapes own their contents,
+// and TeX operators must never become emphasis delimiters.
+private object MathParser : InlineContentParserFactory {
+    override fun getTriggerCharacters() = setOf('$')
+    override fun create() = InlineContentParser { state ->
+        val input = state.scanner()
+        val width = input.matchMultiple('$')
+        if (width !in 1..2) return@InlineContentParser ParsedInline.none()
+        while (input.hasNext()) {
+            when (input.peek()) {
+                '`' -> break
+                '\\' -> {
+                    input.next()
+                    if (input.hasNext()) input.next()
+                }
+                '$' -> {
+                    if (input.matchMultiple('$') == width)
+                        return@InlineContentParser ParsedInline.of(MathSpan(), input.position())
+                    break
+                }
+                else -> input.next()
+            }
+        }
+        ParsedInline.none()
+    }
+}
+
+private object StrikeDelimiter : DelimiterProcessor {
+    override fun getOpeningCharacter() = '~'
+    override fun getClosingCharacter() = '~'
+    override fun getMinLength() = 2
+    override fun process(opening: DelimiterRun, closing: DelimiterRun): Int {
+        if (opening.length() != 2 || closing.length() != 2) return 0
+        val strike = StrikeSpan()
+        val spans = SourceSpans.empty()
+        spans.addAllFrom(opening.getOpeners(2))
+        for (child in Nodes.between(opening.opener, closing.closer)) {
+            spans.addAll(child.sourceSpans)
+            strike.appendChild(child)
+        }
+        spans.addAllFrom(closing.getClosers(2))
+        strike.sourceSpans = spans.sourceSpans
+        opening.opener.insertAfter(strike)
+        return 2
+    }
 }
 
 data class ReadLine(
@@ -120,16 +178,21 @@ class TextDocument(val size: Int, private val load: (Int) -> ReadLine) {
     }
 
     companion object {
-        private val parser by lazy { Parser.builder().includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES).build() }
+        private val parser by lazy {
+            Parser.builder().includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
+                .customInlineContentParserFactory(MathParser)
+                .customDelimiterProcessor(StrikeDelimiter)
+                .build()
+        }
         private val prefix = Regex("""^ {0,3}#{1,6}(?:[ \t]+|$)""")
-        private val formulas = Regex("""\$\$[^$]+\$\$|\$[^$]+\$""")
         private val footnotes = Regex("""\[\^([^\]]+)](?!:)""")
+        private val literalKinds = setOf(InlineMark.Kind.CODE, InlineMark.Kind.MATH, InlineMark.Kind.LINK, InlineMark.Kind.IMAGE)
 
         fun markdown(source: String, continues: Boolean = false): ReadLine {
             val prefixSize = prefix.find(source)?.value?.length ?: 0
             val level = if (prefixSize > 0) source.take(prefixSize).count { it == '#' } else 0
             val raw = source.drop(prefixSize)
-            if (raw.none { it in "*_[`$" } && raw.firstOrNull() !in listOf('-', '+') && raw.firstOrNull()?.isDigit() != true)
+            if (raw.none { it in "*_[`$~<\\" } && raw.firstOrNull() !in listOf('-', '+') && raw.firstOrNull()?.isDigit() != true)
                 return ReadLine(raw,prefixSize,level,continues=continues)
             val hidden = BooleanArray(source.length) { it < prefixSize }
             val styles = mutableListOf<InlineMark>()
@@ -152,21 +215,44 @@ class TextDocument(val size: Int, private val load: (Int) -> ReadLine) {
                     when (block) {
                         is StrongEmphasis -> wrap(2,InlineMark.Kind.BOLD)
                         is Emphasis -> wrap(1,InlineMark.Kind.ITALIC)
-                        is Code -> wrap(source.substring(a,b).takeWhile { it == '`' }.length,InlineMark.Kind.CODE)
+                        is StrikeSpan -> wrap(2,InlineMark.Kind.STRIKE)
+                        is MathSpan -> styles.add(InlineMark(a,b,InlineMark.Kind.MATH))
+                        is Code -> wrap((b - a - block.literal.length) / 2,InlineMark.Kind.CODE)
                         is Image -> styles.add(InlineMark(a,b,InlineMark.Kind.IMAGE,block.destination))
-                        is Link -> styles.add(InlineMark(a,b,InlineMark.Kind.LINK,block.destination))
+                        is Link -> {
+                            val end = if (source[a] == '<') b - 1 else
+                                block.lastChild?.sourceSpans?.lastOrNull()?.let { it.columnIndex + it.length }
+                            if (end != null && end in a+2 until b && (source[end] == ']' || source[end] == '>')) {
+                                hidden[a] = true
+                                hidden.fill(true,end,b)
+                            }
+                            styles.add(InlineMark(a,b,InlineMark.Kind.LINK,block.destination))
+                        }
+                        is Text -> {
+                            var i = a
+                            while (i < b) {
+                                if (source[i] == '\\' && i == source.lastIndex && !continues) hidden[i] = true
+                                else if (source[i] == '\\' && i+1 < b && source[i+1] in '!'..'~' &&
+                                    !source[i+1].isLetterOrDigit()) {
+                                    hidden[i] = true
+                                    i++
+                                }
+                                i++
+                            }
+                        }
                     }
                 }
-                var child = block.firstChild
+                var child = block.lastChild
                 while (child != null) {
                     nodes.add(child)
-                    child = child.next
+                    child = child.previous
                 }
             }
-            for (m in formulas.findAll(source)) if (styles.none { m.range.first in it.start until it.end })
-                styles.add(InlineMark(m.range.first,m.range.last + 1,InlineMark.Kind.MATH))
-            for (m in footnotes.findAll(source)) styles.add(InlineMark(m.range.first,m.range.last + 1,
-                InlineMark.Kind.LINK, "#^" + m.groupValues[1]))
+            for (m in footnotes.findAll(source)) {
+                if (m.range.first > 0 && hidden[m.range.first - 1] && source[m.range.first - 1] == '\\') continue
+                if (styles.any { m.range.first in it.start until it.end && it.kind in literalKinds }) continue
+                styles.add(InlineMark(m.range.first,m.range.last + 1,InlineMark.Kind.LINK, "#^" + m.groupValues[1]))
+            }
             val offsets = source.indices.filterNot { hidden[it] }.toIntArray()
             val text = buildString { for (i in offsets) append(source[i]) }
             val line = ReadLine(text, offsets.firstOrNull() ?: prefixSize, level, list, continues = continues,
@@ -178,17 +264,18 @@ class TextDocument(val size: Int, private val load: (Int) -> ReadLine) {
         fun open(source: String, markdown: Boolean): TextDocument {
             val lines = source.lines()
             var fence = false
-            val horizontal = BooleanArray(lines.size) { i ->
+            val code = BooleanArray(lines.size) { i ->
                 val row = lines[i].trimStart()
                 val marker = row.startsWith("~~~") || row.startsWith("```")
                 if (marker) fence = !fence
-                marker || fence || row.startsWith('|')
+                marker || fence
             }
             return TextDocument(lines.size) { page ->
                 val line = lines[page-1]
                 when {
                     !markdown -> ReadLine(line)
-                    horizontal[page-1] -> ReadLine(line,horizontal=true)
+                    code[page-1] -> ReadLine(line,horizontal=true)
+                    line.trimStart().startsWith('|') -> markdown(line).copy(horizontal=true)
                     else -> markdown(line)
                 }
             }

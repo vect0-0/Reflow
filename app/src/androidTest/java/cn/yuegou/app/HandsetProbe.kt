@@ -103,19 +103,29 @@ internal class HandsetProbe(private val inst: Instrumentation, private val args:
         check(edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, term)
         }))
-        val submitted = if (pdf) {
-            awaitNode { it.isEditable && it.text?.contains(term) == true }
-            val submit = button("搜索全文")
-            clock.also { check(submit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) }
-        } else input
-        val prefix = if (pdf) "第 1 页 · " else "第 1 段 · "
-        awaitNode { it.text?.startsWith(prefix) == true || (!pdf && it.text?.startsWith("1/") == true) }
-        log("run=$i first_hit_ms=${clock-submitted}")
-        check(button("关闭").performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        if (!pdf) {
-            awaitNode { it.text?.toString()?.contains(term) == true && !it.isEditable }
-            showTools()
+        // The title may precede the first match. Check the visible result heading
+        // and its snippet together, never the query field or the reader underneath.
+        val first = Regex("第 [1-9][0-9]* 段 · 第 1 处")
+        awaitNode { label ->
+            val text = label.text?.toString().orEmpty()
+            val heading = if (pdf) text.startsWith("第 1 页") else first.matches(text)
+            heading && matching(label.parent) {
+                !it.isEditable && it.text?.contains(term, ignoreCase = true) == true
+            } != null
         }
+        log("run=$i first_hit_ms=${clock-input}")
+        check(button(if (pdf) "取消" else "关闭").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        val until = clock + 12000
+        while (matching(uiAutomation.rootInActiveWindow) { it.isEditable } != null) {
+            check(clock < until) { "Search input did not close" }
+            SystemClock.sleep(25)
+        }
+        inst.waitForIdleSync()
+        if (!pdf) awaitNode { it.text?.toString()?.contains(term) == true && !it.isEditable }
+        else runOnMainSync { check(paper(activity.window.decorView) is PdfView) }
+        // Let Compose publish the restored overlay before deciding whether to tap.
+        SystemClock.sleep(300)
+        showTools()
         awaitNode { it.contentDescription?.toString() == "搜索" }
     }
 

@@ -1,6 +1,7 @@
 package cn.yuegou.app
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardActions
@@ -9,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalConfiguration
@@ -90,22 +92,13 @@ internal fun BoxScope.SearchText(s: ReadingText, search: TextSearch) {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (search.failed) RetryScan(s, search)
                 else if (!search.complete) Text("部分结果", style = MaterialTheme.typography.bodySmall)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(enabled = index > 0, onClick = { s.pickHit(index - 1) }) { Text("上一处") }
-                    Text("${index + 1}/${search.hits.size}", modifier = Modifier.weight(1f, fill=false),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (search.limited && index == search.hits.lastIndex) {
-                        TextButton(onClick = search::more) { Text("更多结果") }
-                    } else TextButton(enabled = index < search.hits.lastIndex,
-                        onClick = { s.pickHit(index + 1) }) { Text("下一处") }
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = s::endSearch, modifier = Modifier.weight(1f)) { Text("返回") }
-                    TextButton(onClick = { search.editing = true }, modifier = Modifier.weight(1.2f)) { Text("修改搜索") }
-                    TextButton(enabled = s.canResume, onClick = s::resume, modifier = Modifier.weight(1.6f)) {
-                        Text("从这里继续读")
-                    }
-                }
+                SearchPosition(
+                    query = search.query, index = index, total = search.hits.size,
+                    previous = { s.pickHit(index - 1) }, next = { s.pickHit(index + 1) },
+                    edit = { search.editing = true }, close = s::endSearch,
+                    backLabel = "回到第 ${search.start.page} 段", resume = s::resume, canResume = s.canResume,
+                    more = if (search.limited && index == search.hits.lastIndex) search::more else null
+                )
             }
         }
         return
@@ -116,11 +109,12 @@ internal fun BoxScope.SearchText(s: ReadingText, search: TextSearch) {
     LaunchedEffect(Unit) {
         if (config.screenHeightDp >= 520 && config.fontScale <= 1.5f) requester.requestFocus()
     }
-    Surface(Modifier.align(Alignment.TopCenter).imePadding(), tonalElevation = 4.dp) {
-        Column(Modifier.fillMaxWidth().heightIn(max = 368.dp).padding(horizontal = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+    Surface(Modifier.fillMaxSize().imePadding()) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(value = search.query, onValueChange = s::changeQuery,
-                    label = { Text("书内搜索") }, maxLines = 2,
+                    placeholder = { Text("书内搜索") }, maxLines = 2,
+                    leadingIcon = { Glyph(R.drawable.lc_search) },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
                     trailingIcon = if (search.query.isEmpty()) null else {
@@ -131,18 +125,25 @@ internal fun BoxScope.SearchText(s: ReadingText, search: TextSearch) {
             }
             if (search.query.isNotEmpty()) {
                 if (search.failed) RetryScan(s, search)
-                else Text(when {
+                else Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(when {
                     search.complete && search.hits.isEmpty() -> "无匹配"
                     search.complete -> "找到 ${search.hits.size} 处"
                     search.hits.isEmpty() -> "搜索中"
                     else -> "${search.hits.size} 处 · 部分结果"
                 } + if (!search.complete && search.scanned > 0) " · 已扫描至第 ${search.scanned} 段" else "",
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
+                    style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    Text(s.book.name, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                HorizontalDivider()
                 key(search) {
                     LazyColumn(Modifier.weight(1f, fill = false)) {
                         items(search.hits.size) { index ->
                             val hit = search.hits[index]
-                            SearchContext(s, hit, index) {
+                            SearchContext(s, hit, index, search.selected == index) {
                                 focus.clearFocus()
                                 s.pickHit(index)
                             }
@@ -167,14 +168,13 @@ private fun RetryScan(s: ReadingText, search: TextSearch) {
 }
 
 @Composable
-private fun SearchContext(s: ReadingText, hit: TextLocation, index: Int, select: () -> Unit) {
+private fun SearchContext(s: ReadingText, hit: TextLocation, index: Int, selected: Boolean, select: () -> Unit) {
     val source by produceState(s.pages.cached(hit.page)?.line, hit) {
         if (value == null) s.attempt { value = withContext(Dispatchers.IO) { s.document?.get(hit.page) } }
     }
     val line = source
-    val highlight = MaterialTheme.colorScheme.primaryContainer
+    val highlight = if (LocalReadAppearance.current.theme.dark) Color(0xff634d22) else Color(0xffffe39b)
     val text = buildAnnotatedString {
-        append("第 ${hit.page} 段 · ")
         if (line != null) {
             val start = line.display(hit.start)
             val end = if (hit.endPage == hit.page) line.display(hit.end) else line.text.length
@@ -185,7 +185,15 @@ private fun SearchContext(s: ReadingText, hit: TextLocation, index: Int, select:
             addStyle(SpanStyle(background = highlight), prefix + start - left, prefix + minOf(end,right) - left)
         }
     }
-    Text(text, Modifier.fillMaxWidth().clickable(onClick = select)
+    Column(Modifier.fillMaxWidth()
+        .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+        .clickable(onClick = select)
         .semantics { contentDescription = "第 ${hit.page} 段，第 ${index + 1} 处" }
-        .heightIn(min = 48.dp).padding(vertical = 10.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        .heightIn(min = 48.dp).padding(horizontal = 20.dp, vertical = 14.dp)) {
+        Text("第 ${hit.page} 段 · 第 ${index+1} 处", color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.labelMedium)
+        Spacer(Modifier.height(5.dp))
+        Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+    HorizontalDivider()
 }

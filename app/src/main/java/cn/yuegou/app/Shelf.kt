@@ -32,6 +32,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 
 private const val NONE = "uncategorized"
 private fun Book.inTopic(id: String?) = when (id) {
@@ -50,7 +55,8 @@ private fun Book.position() = when {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable private fun Front(style: LibraryStyle, title: String?, recent: List<Book>, onSearch: () -> Unit,
-    decorate: () -> Unit, open: (Book) -> Unit, menu: (Book) -> Unit, back: (() -> Unit)?) {
+    decorate: () -> Unit, open: (Book) -> Unit, menu: (Book) -> Unit, back: (() -> Unit)?,
+    noteActions: (@Composable () -> Unit)? = null) {
     val skin = style.skin
     val home = title == null
     val banner = home
@@ -62,7 +68,8 @@ private fun Book.position() = when {
                 Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically) {
                     Text(title ?: style.name,Modifier.weight(1f,fill=false).padding(start=6.dp),
                         fontFamily=if (home && skin != Skin.CITY) FontFamily.Serif else FontFamily.SansSerif,
-                        fontSize=if (!home || style.name.length > 7) 21.sp else 28.sp, lineHeight=32.sp,
+                        color = if (home) skin.ink else MaterialTheme.colorScheme.onSurface,
+                        fontSize=if (home && style.name.length > 7) 21.sp else 28.sp, lineHeight=32.sp,
                         fontWeight=FontWeight.Bold,maxLines=2,overflow=TextOverflow.Ellipsis)
                     if (home) Text("藏\n书", Modifier.padding(start=6.dp)
                         .background(Color(0xffac3927), RoundedCornerShape(3.dp)).padding(3.dp),
@@ -71,10 +78,11 @@ private fun Book.position() = when {
                 Row(Modifier.background(if (home) skin.paper.copy(alpha=.84f) else Color.Transparent,
                     RoundedCornerShape(24.dp))) {
                     Action(R.drawable.lc_search,"搜索",onSearch)
-                    Action(R.drawable.lc_palette,"装扮文库",decorate)
+                    if (home) Action(R.drawable.lc_palette,"装扮文库",decorate)
+                    noteActions?.invoke()
                 }
             }
-            if (banner) Spacer(Modifier.height(if (recent.isEmpty()) 116.dp else 84.dp))
+            if (banner) Spacer(Modifier.height(if (recent.isEmpty()) 116.dp else 94.dp))
             if (recent.isNotEmpty() && LocalDensity.current.fontScale >= 1.5f) {
                 Plank(style)
                 Column(Modifier.background(skin.paper)) {
@@ -107,16 +115,17 @@ private fun Book.position() = when {
                             .combinedClickable(onClick = { open(book) }, onLongClick = { menu(book) },
                                 onLongClickLabel = "资料操作"), horizontalAlignment = Alignment.CenterHorizontally) {
                             Binding(book.name, if (book.format == BookFormat.MARKDOWN) "MD" else book.format.name,
-                                book.id, Modifier.size(coverWidth,coverHeight), i == 0)
+                                book.id, Modifier.size(coverWidth,coverHeight), pattern = i)
                             Spacer(Modifier.height(PlankHeight))
                             Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(8.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(book.position(), fontSize = 12.sp, lineHeight = 16.sp,
+                                    color = if (i == 0) skin.accent else MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                                 if (!book.encrypted) LinearProgressIndicator(
                                     { (book.page.toFloat() / book.pages.coerceAtLeast(1)).coerceIn(0f,1f) },
                                     Modifier.fillMaxWidth(.82f).padding(top = 4.dp).height(3.dp),
-                                    color = if (i == 0) skin.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = skin.accent,
                                     trackColor = skin.soft)
                             }
                         }
@@ -145,12 +154,15 @@ private fun Book.position() = when {
             Column(Modifier.weight(1f).heightIn(min=48.dp).selectable(
                 selected = tab == i, role = Role.Tab, onClick = { select(i) }),
                 horizontalAlignment=Alignment.CenterHorizontally) {
+                val tint = if (tab == i) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 Box(Modifier.background(if (tab==i) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                    RoundedCornerShape(18.dp)).padding(horizontal=14.dp,vertical=4.dp)) { Glyph(icons[i]) }
-                Text(s,fontSize=12.sp,fontWeight=FontWeight.SemiBold)
+                    RoundedCornerShape(18.dp)).padding(horizontal=14.dp,vertical=4.dp)) {
+                    CompositionLocalProvider(LocalContentColor provides tint) { Glyph(icons[i]) }
+                }
+                Text(s,fontSize=12.sp,fontWeight=FontWeight.SemiBold,color=tint)
             }
         }
-        if (tab != 2) plus() else Spacer(Modifier.size(48.dp))
+        plus()
     }
 }
 
@@ -162,7 +174,8 @@ private fun Book.position() = when {
     decor: LibraryStyle, mutate: (suspend () -> Unit) -> Unit, reference: (PersonalNote) -> Unit,
     sort: ShelfSort, changeSort: (ShelfSort) -> Unit,
     pick: (Intake) -> Unit, addLink:(Intake)->Unit, open: (Book) -> Unit,
-    remove: (Book) -> Unit, favorite: (String, Boolean) -> Unit,
+    openTool: (Book, String) -> Unit, remove: (Book) -> Unit, favorite: (String, Boolean) -> Unit,
+    creatingTopic: Boolean, createTopic: (String, (Topic) -> Unit) -> Unit,
     model: ShelfModel = viewModel(),
 ) {
     val context = LocalContext.current
@@ -202,13 +215,15 @@ private fun Book.position() = when {
         }
     }
     val noteBookName = byId[noteFilter.bookId]?.name
-    val filter = remember(needNotes,topic,tab,term,section,noteFilter) { Any() }
+    val groupByBook = tab == 2 && model.groupByBook
+    val filter = remember(needNotes,topic,tab,term,section,noteFilter,groupByBook) { Any() }
     val request = remember(filter,notesEpoch,notes,books,favoriteIds,topics) { Any() }
-    var result by remember(filter) { mutableStateOf<Pair<Any,List<PersonalNote>>?>(null) }
+    data class Matches(val request: Any, val hits: List<PersonalNote>, val groups: Map<String,List<PersonalNote>>)
+    var result by remember(filter) { mutableStateOf<Matches?>(null) }
     LaunchedEffect(request) {
         if (!needNotes || notes == null) return@LaunchedEffect
-        val rows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            notes.values.asSequence().flatten().filter { n ->
+        result = withContext(Dispatchers.Default) {
+            val rows = notes.values.asSequence().flatten().filter { n ->
                 val b = byId[n.bookId] ?: return@filter false
                 (tab!=1 || b.inTopic(topic)) && !b.encrypted &&
                     (tab!=0 || (section!=ShelfSection.STARS || b.id in favoriteIds) && (section!=ShelfSection.ALL || b.topicIds.isEmpty())) &&
@@ -216,17 +231,28 @@ private fun Book.position() = when {
                     (n.body.contains(term,true) || n.quote.contains(term,true) || b.name.contains(term,true) ||
                         topics.any { it.id in b.topicIds && it.name.contains(term,true) })
             }.sortedWith(compareByDescending<PersonalNote> { it.updated }.thenBy { it.id }).toList()
+            val zone = ZoneId.systemDefault()
+            Matches(request, rows, if (tab != 2) mapOf("" to rows) else rows.groupBy { note ->
+                if (groupByBook) note.bookId
+                else Instant.ofEpochMilli(note.updated).atZone(zone).toLocalDate().toString()
+            })
         }
-        result = request to rows
     }
-    val hits = result?.second.orEmpty()
-    val ready = result?.first === request
+    val hits = result?.hits.orEmpty()
+    val ready = result?.request === request
+    val groups = result?.groups.orEmpty()
     val export = viewModel { ExportState() }
+    fun previewExport() {
+        val range = if (tab == 2) noteFilter.range(group?.name,noteBookName,term)
+            else NoteFilter(topicId = topic).range(group?.name ?: "未分类",null,term)
+        export.prepare(hits, books, range)
+    }
     var panel by remember { mutableStateOf("") }
     var target by remember { mutableStateOf<Book?>(null) }
     var draft by remember { mutableStateOf<LibraryStyle?>(null) }
     val style = draft ?: decor
     var selected by remember(tab,topic,notePage,section,term,rows) { mutableStateOf(emptySet<String>()) }
+    var creating by remember { mutableStateOf(false) }
     var chosen by remember { mutableStateOf(emptySet<String>()) }
     var name by remember { mutableStateOf("") }
     var undo by remember { mutableStateOf<Pair<Set<String>,String>?>(null) }
@@ -263,7 +289,12 @@ private fun Book.position() = when {
     }
     fun menu(row:Book) { target = row; panel="资料操作" }
     fun close() { panel="" }
-    fun selectTopic(id:String?) { model.topicId=id; model.topicNotes=false; model.search("") }
+    fun selectTopic(id: String?) {
+        clearSearch()
+        model.searchOpen -= tab
+        model.topicId = id
+        model.topicNotes = false
+    }
     fun back() {
         when {
             selected.isNotEmpty() -> selected=emptySet()
@@ -298,6 +329,8 @@ private fun Book.position() = when {
     BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
         val wide = maxWidth>=720.dp
         val density = LocalDensity.current
+        val separateCount = density.fontScale > 1.3f && maxWidth < 500.dp
+        val countLabel = if (term.isEmpty() && noteFilter == NoteFilter()) "${hits.size} 条记录" else "已筛选 · ${hits.size} 条"
         val nav: @Composable () -> Unit = {
             Destinations(tab,wide,{ destination ->
                 selected=emptySet()
@@ -322,11 +355,21 @@ private fun Book.position() = when {
                                     }
                                     model.searchOpen+=tab
                                 }
-                            },{draft=decor},::activate,::menu,if (tab==1 && !overview) ::back else null)
+                            },{draft=decor},::activate,::menu,if (tab==1 && !overview) ::back else null,
+                            noteActions = if (tab != 2) null else ({
+                                var showFilter by remember { mutableStateOf(false) }
+                                IconButton({ showFilter = true }) { Glyph(R.drawable.lc_settings_2, "筛选笔记") }
+                                if (showFilter) NoteFilterSheet(noteFilter,topics,books,{ showFilter = false },notes,term) {
+                                    changeNoteFilter(it)
+                                    showFilter = false
+                                }
+                                IconButton(::previewExport, enabled = ready) { Glyph(R.drawable.lc_arrow_up_right,"导出笔记") }
+                            }))
                         if (searching) {
                             OutlinedTextField(query,::updateSearch,
                                 Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 8.dp).focusRequester(inputFocus),
-                                label={Text("搜索 · "+scopeName)},singleLine=true,
+                                placeholder={Text("搜索 · "+scopeName, maxLines = 1, overflow = TextOverflow.Ellipsis)},
+                                shape = RoundedCornerShape(8.dp), leadingIcon = { Glyph(R.drawable.lc_search) },singleLine=true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
                                 trailingIcon={Action(R.drawable.lc_x,"清除搜索",::clearSearch)})
@@ -382,23 +425,29 @@ private fun Book.position() = when {
                                             ShelfTab("笔记",notePage,"分类笔记") { model.topicNotes=true }
                                         }
                                         else -> {
-                                            var filtering by remember { mutableStateOf(false) }
-                                            TextButton({ filtering = true }) { Text("筛选笔记") }
-                                            if (filtering) NoteFilterSheet(noteFilter, topics, books, { filtering = false }) {
-                                                changeNoteFilter(it)
-                                                filtering = false
+                                            ShelfTab("按时间", !groupByBook) {
+                                                model.groupByBook = false
+                                                list.requestScrollToItem(0)
+                                            }
+                                            ShelfTab("按资料", groupByBook) {
+                                                model.groupByBook = true
+                                                list.requestScrollToItem(0)
                                             }
                                         }
                                     }
                                 }
                                 if (tab == 1 && group!=null) Action(R.drawable.lc_ellipsis_vertical,"管理分类"){target=null;panel="管理分类"}
-                                if (notePage) TextButton({
-                                    val range = if (tab == 2) noteFilter.range(group?.name,noteBookName,term)
-                                        else NoteFilter(topicId = topic).range(scopeName,null,term)
-                                    export.prepare(hits, books, range)
-                                }, enabled = ready) { Text("导出笔记") }
-                                else Action(R.drawable.lc_arrow_down_wide_narrow,"排序"){panel="排序"}
+                                if (tab == 2 && ready && !separateCount) Text(countLabel,
+                                    Modifier.padding(end = 10.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                else if (tab == 1 && notePage) IconButton(::previewExport, enabled = ready) {
+                                    Glyph(R.drawable.lc_arrow_up_right,"导出笔记")
+                                }
+                                else if (!notePage) SortMenu(sort,changeSort)
                             }
+
+                            if (tab == 2 && ready && separateCount) Text(countLabel,
+                                Modifier.padding(horizontal = 20.dp, vertical = 6.dp), fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (tab == 2 && noteFilter != NoteFilter()) {
                                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -429,9 +478,10 @@ private fun Book.position() = when {
                                     if (selected.isNotEmpty()) Checkbox(book.itemId in selected,{toggle(book.itemId)})
                                     else FormatTile(type)
                                     Column(Modifier.weight(1f).padding(horizontal=12.dp,vertical=10.dp)) {
-                                        Text(book.name, fontSize = 16.sp, lineHeight = 22.sp, maxLines=2,
+                                        Text(markQuery(book.name, term), fontSize = 16.sp, lineHeight = 22.sp, maxLines=2,
                                             overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.Medium)
                                         val meta=when {
+                                            term.isNotEmpty() && book in recent -> "在读 · " + book.position()
                                             book.format==BookFormat.LINK -> "仅链接 · "+Uri.parse(book.url).host
                                             book.format==BookFormat.WEB -> book.position()+" · "+labels.ifEmpty { "未分类" }
                                             else -> labels.ifEmpty { "未分类" }+" · "+book.position()
@@ -457,14 +507,23 @@ private fun Book.position() = when {
                                 when {
                                     noteFailure -> TextButton({ noteFailure = false }) { Text("笔记读取失败，重试") }
                                     !ready -> LinearProgressIndicator()
-                                    else -> Text("笔记 · "+hits.size,Modifier.padding(12.dp))
+                                    tab != 2 -> Text("笔记 · "+hits.size,Modifier.padding(12.dp))
                                 }
                             }
-                            items(hits,key={"note:"+it.id}) { n ->
-                                byId[n.bookId]?.let { book ->
-                                    NoteRow(n,book,library,reference) { mutate {} }
+                            groups.forEach { (key, entries) ->
+                                if (tab == 2) item("group:$key") {
+                                    val label = if (groupByBook) byId[key]?.name.orEmpty() else noteDate(LocalDate.parse(key))
+                                    Text(label, Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp),
+                                        fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                items(entries,key={"note:"+it.id}) { n ->
+                                    byId[n.bookId]?.let { book ->
+                                        NoteRow(n,book,library,reference) { mutate {} }
+                                    }
                                 }
                             }
+
                             if (ready && hits.isEmpty() && rows.isEmpty()) item {
                                 when {
                                     term.isNotEmpty() -> TextButton(::clearSearch,Modifier.fillMaxWidth()) { Text("清除搜索") }
@@ -493,6 +552,7 @@ private fun Book.position() = when {
     }
     }
     }
+    LibraryTheme(style) {
     draft?.let { DecorSheet(it,{next->draft=next},{draft=null}) }
     val book=target?.let { chosenBook -> books.find { it.itemId==chosenBook.itemId } }
     val intake=Intake(topic=group?.id)
@@ -502,34 +562,111 @@ private fun Book.position() = when {
         "下载" -> if (book != null) OfflineDialog(book,library,::close) { close();mutate {} }
         "格式转换" -> if (book != null) ConvertDialog(book,library.file(book),::close)
         "图片转 PDF" -> PhotosToPdf(::close)
-        else -> ModalBottomSheet(::close, sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=20.dp).imePadding()) {
-                Text(panel,style=MaterialTheme.typography.titleLarge)
-                @Composable fun option(label:String, action:()->Unit) {
-                    TextButton(action,Modifier.fillMaxWidth()) { Text(label,Modifier.fillMaxWidth()) }
+        "从书架移除" -> if (book != null) AlertDialog(
+            onDismissRequest = ::close, containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("从书架移除？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(book.name, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text("将移除本地副本、已保存的修改、阅读进度、书签、批注和个人笔记。此操作无法撤销。")
+                    Text("来源文件和独立导出的文件会保留。")
                 }
+            }, dismissButton = { TextButton(::close) { Text("取消") } },
+            confirmButton = {
+                Button({ close(); remove(book) }, colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
+                    shape = RoundedCornerShape(8.dp)) { Text("确认移除") }
+            })
+        "从书架选择" -> if (group != null) UiSheet(panel, ::close, scroll = false, footer = {
+            Button({
+                val ids = chosen
+                mutate { library.addToTopics(ids, setOf(group.id)) }
+                close()
+            }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = chosen.isNotEmpty(),
+                shape = RoundedCornerShape(8.dp)) { Text("将 ${chosen.size} 份资料加入「${group.name}」") }
+        }) {
+            val available = remember(books,group) { books.filterNot { group.id in it.topicIds } }
+            if (available.isEmpty()) Text("没有可加入的资料")
+            LazyColumn {
+                items(available,key = { it.itemId }) { b ->
+                    val on = b.itemId in chosen
+                    Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clickable {
+                        chosen = if (on) chosen-b.itemId else chosen+b.itemId
+                    }, verticalAlignment = Alignment.CenterVertically) {
+                        FormatTile(b.format.name)
+                        Text(b.name,Modifier.weight(1f).padding(horizontal = 12.dp),maxLines = 2,overflow = TextOverflow.Ellipsis)
+                        Checkbox(on,null)
+                    }
+                }
+            }
+        }
+        "管理分类", "加入分类" -> if (panel == "管理分类" && target == null && group != null) {
+            UiSheet(panel, ::close) {
+                UiActionRow(R.drawable.lc_pencil_line,"修改分类名称") {name=group.name;panel="分类改名"}
+                UiActionRow(R.drawable.lc_x,"删除分类",danger = true) {panel="删除分类"}
+            }
+        } else UiSheet(panel, ::close, scroll = false, footer = {
+            val batch = panel == "加入分类"
+            Button({
+                val ids = chosen
+                if (batch) {
+                    val documents = selected
+                    mutate { library.addToTopics(documents,ids) }
+                    selected = emptySet()
+                } else if (book != null) mutate { library.setTopics(book.itemId,ids) }
+                close()
+            }, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp),
+                enabled = if (batch) chosen.isNotEmpty() else book != null) {
+                Text("应用 · 已选 ${chosen.size} 个分类")
+            }
+        }) {
+            LazyColumn {
+                if (panel == "管理分类" && book != null) item {
+                    Row(Modifier.padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        FormatTile(book.format.name)
+                        Text(book.name, Modifier.padding(start = 12.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    HorizontalDivider()
+                }
+                items(topics, key = { it.id }) { t ->
+                    val on = t.id in chosen
+                    Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).clickable {
+                        chosen = if (on) chosen-t.id else chosen+t.id
+                    }, verticalAlignment = Alignment.CenterVertically) {
+                        Glyph(R.drawable.lc_folder_open)
+                        Text(t.name,Modifier.weight(1f).padding(horizontal = 12.dp))
+                        Checkbox(on,null)
+                    }
+                }
+                item { UiActionRow(R.drawable.lc_plus,"新建分类") { name = ""; creating = true } }
+            }
+            if (creating) AlertDialog(onDismissRequest = { if (!creatingTopic) creating = false }, title = { Text("新建分类") },
+                text = { OutlinedTextField(name,{name=it}, enabled = !creatingTopic, singleLine = true, label = { Text("名称") }) },
+                dismissButton = { TextButton({ creating = false }, enabled = !creatingTopic) { Text("取消") } },
+                confirmButton = { TextButton({
+                    val text = name.trim()
+                    val existing = topics.find { it.name == text }
+                    fun selectCreated(topic: Topic) {
+                        chosen += topic.id
+                        creating = false
+                    }
+                    if (existing != null) selectCreated(existing) else createTopic(text, ::selectCreated)
+                }, enabled = name.isNotBlank() && !creatingTopic) { Text("确认") } })
+        }
+        else -> key(panel) {
+            UiSheet(if (panel == "资料操作") book?.name ?: panel else panel, ::close) {
                 when(panel) {
                     "添加资料" -> {
-                        option("选取文件") {close();pick(intake)}
-                        option("粘贴链接") {close();addLink(intake)}
-                        option("图片转 PDF") {panel="图片转 PDF"}
-                    }
-                    "排序" -> {
-                        ShelfSort.entries.forEach { s -> option(s.label+if (sort==s) " · 当前" else "") {changeSort(s);close()} }
-                    }
-                    "管理分类" -> {
-                        if (tab==1 && group!=null && selected.isEmpty() && target==null) {
-                            option("修改分类名称") {name=group.name;panel="分类改名"}
-                            option("删除分类") {panel="删除分类"}
-                        } else if (book!=null) {
-                            TopicChecks(topics,chosen){chosen=it}
-                            option("应用") {val ids=chosen;mutate {library.setTopics(book.itemId,ids)};close()}
-                        }
+                        UiActionRow(R.drawable.lc_folder_open,"选取文件","PDF、Markdown、TXT",true) {close();pick(intake)}
+                        UiActionRow(R.drawable.lc_link_2,"粘贴链接","仅保存网址或下载离线副本",true) {close();addLink(intake)}
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                        UiActionRow(R.drawable.lc_file_text,"图片转 PDF",chevron = true) {panel="图片转 PDF"}
                     }
                     "删除分类" -> if(group!=null) {
                         Text("只解除《"+group.name+"》的关联，保留资料、来源、进度及笔记。")
-                        option("确认删除") {mutate {library.deleteTopic(group.id)};selectTopic(null);close()}
+                        UiActionRow(R.drawable.lc_x,"确认删除",danger = true) {mutate {library.deleteTopic(group.id)};selectTopic(null);close()}
                     }
+
                     "新建分类","分类改名","改显示名" -> {
                         OutlinedTextField(name,{name=it},singleLine=true,label={Text("名称")})
                         Button({
@@ -544,69 +681,105 @@ private fun Book.position() = when {
                         },enabled=name.isNotBlank()) {Text("确认")}
                     }
                     "添加到分类" -> {
-                        if (group!=null) option("从书架选择") {chosen=emptySet();panel="从书架选择"}
-                        option("收集新资料") {panel="添加资料"}
+                        if (group!=null) UiActionRow(R.drawable.lc_library_big,"从书架选择",chevron = true) {chosen=emptySet();panel="从书架选择"}
+                        UiActionRow(R.drawable.lc_plus,"收集新资料",chevron = true) {panel="添加资料"}
                     }
-                    "从书架选择" -> if (group!=null) {
-                        books.filterNot { group.id in it.topicIds }.forEach { b ->
-                            option((if (b.itemId in chosen) "已选 · " else "")+b.name) {
-                                chosen=if(b.itemId in chosen) chosen-b.itemId else chosen+b.itemId
-                            }
+                    "资料操作" -> if (book != null) {
+                        val star = book.id in favoriteIds
+                        val labels = topics.filter { it.id in book.topicIds }.joinToString("、") { it.name }
+                        val format = if (book.format == BookFormat.MARKDOWN) "Markdown" else book.format.name
+                        val info = if (book.format == BookFormat.PDF && !book.encrypted) "${book.pages} 页" else book.position()
+                        Text("$format · $info",color=MaterialTheme.colorScheme.onSurfaceVariant, fontSize=14.sp)
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                        UiActionRow(R.drawable.lc_star, if (star) "取消收藏" else "收藏") {favorite(book.id,!star);close()}
+                        UiActionRow(R.drawable.lc_pencil_line,"改显示名") {name=book.name;panel="改显示名"}
+                        UiActionRow(R.drawable.lc_folder_open,"管理分类",labels.ifEmpty { "未分类" },true) {
+                            chosen=book.topicIds;panel="管理分类"
                         }
-                        option("加入分类") {val ids=chosen;mutate {library.addToTopics(ids,setOf(group.id))};close()}
-                    }
-                    "加入分类" -> {
-                        TopicChecks(topics,chosen){chosen=it}
-                        option("确认加入") {
-                            val ids=selected
-                            val destinations=chosen
-                            mutate {library.addToTopics(ids,destinations)}
-                            selected=emptySet()
-                            close()
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                        if (book.url != null) UiActionRow(R.drawable.lc_link_2,"打开原链接",chevron = true) {panel="打开原链接"}
+                        if (book.format == BookFormat.LINK) {
+                            UiActionRow(R.drawable.lc_file_text,"关联本地文件"){close();pick(Intake(link=book))}
+                            UiActionRow(R.drawable.lc_globe,"保存离线"){panel="下载"}
                         }
-                    }
-                    "资料操作" -> if (book!=null) {
-                        Text(book.name)
-                        val star=book.id in favoriteIds
-                        option(if(star) "取消收藏" else "收藏") {favorite(book.id,!star);close()}
-                        option("改显示名") {name=book.name;panel="改显示名"}
-                        option("管理分类") {chosen=book.topicIds;panel="管理分类"}
-                        if (book.url!=null) option("打开原链接"){panel="打开原链接"}
-                        if (book.format==BookFormat.LINK) {
-                            option("关联本地文件"){close();pick(Intake(link=book))}
-                            option("保存离线"){panel="下载"}
-                        }
-                        if (book.format==BookFormat.WEB) {
-                            option("刷新离线内容"){panel="下载"}
+                        if (book.format == BookFormat.WEB) {
+                            UiActionRow(R.drawable.lc_globe,"刷新离线内容"){panel="下载"}
                             book.missing.forEach { Text("缺失 · $it") }
                         }
-                        if (!book.encrypted && book.format !in listOf(BookFormat.LINK,BookFormat.PDF))
-                            option("格式转换"){panel="格式转换"}
-                        option("从书架移除"){panel="从书架移除"}
+                        if (book.format == BookFormat.PDF) {
+                            if (!book.encrypted && !book.readOnlyOriginal)
+                                UiActionRow(R.drawable.lc_folders,"页面整理",chevron = true) {
+                                    close(); openTool(book, "workshop")
+                                }
+                            UiActionRow(R.drawable.lc_arrow_up_right,
+                                if (book.encrypted) "分享或导出原件" else "分享、导出与转换",chevron = true) {
+                                close(); openTool(book, if (book.encrypted) "file" else "tools")
+                            }
+                        } else if (book.format != BookFormat.LINK && !book.encrypted)
+                            UiActionRow(R.drawable.lc_file_code,"格式转换",chevron = true) {panel="格式转换"}
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                        UiActionRow(R.drawable.lc_x,"从书架移除",danger = true) {panel="从书架移除"}
                     }
-                    "从书架移除" -> if(book!=null) {
-                        Text("移除《"+book.name+"》的本地副本、已保存的修改、笔记、阅读进度、书签和批注？不能撤销。来源文件和已另存的输出不变。")
-                        option("确认移除"){close();remove(book)}
-                    }
+
                     "打开原链接" -> book?.url?.let { url ->
                         Text(url)
-                        option("打开原链接") {
+                        UiActionRow(R.drawable.lc_arrow_up_right,"打开原链接") {
                             try {
                                 require(sharedLinks(url).singleOrNull()==url)
                                 context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
                                 close()
                             } catch (_:Exception) {Toast.makeText(context,"无法打开，可复制网址",Toast.LENGTH_SHORT).show()}
                         }
-                        option("复制网址") {
+                        UiActionRow(R.drawable.lc_copy,"复制网址") {
                             context.getSystemService(android.content.ClipboardManager::class.java)
                                 .setPrimaryClip(android.content.ClipData.newPlainText("网址",url));close()
                         }
                     }
                 }
-                option("取消",::close)
             }
         }
     }
+    }
+    }
+}
+
+
+private fun noteDate(date: LocalDate): String {
+    val today = LocalDate.now()
+    val prefix = when {
+        date == today -> "今天   "
+        date == today.minusDays(1) -> "昨天   "
+        date.year != today.year -> "${date.year} 年 "
+        else -> ""
+    }
+    return "$prefix${date.monthValue} 月 ${date.dayOfMonth} 日"
+}
+
+private fun markQuery(title: String, term: String) = buildAnnotatedString {
+    append(title)
+    if (term.isEmpty()) return@buildAnnotatedString
+    var index = title.indexOf(term, ignoreCase = true)
+    while (index >= 0) {
+        addStyle(SpanStyle(background = Color(0xffffe196), color = Color(0xff23302d)), index, index + term.length)
+        index = title.indexOf(term, index + term.length, ignoreCase = true)
+    }
+}
+
+@Composable private fun SortMenu(sort: ShelfSort, change: (ShelfSort) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Action(R.drawable.lc_arrow_down_wide_narrow, "排序") { expanded = true }
+        DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(8.dp),
+            containerColor = MaterialTheme.colorScheme.surface) {
+            ShelfSort.entries.forEach { option ->
+                val active = option == sort
+                DropdownMenuItem(modifier = Modifier.widthIn(min = 172.dp).semantics { selected = active },
+                    text = { Text(option.label, color = if (active) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal) },
+                    trailingIcon = { if (active) Glyph(R.drawable.lc_check) },
+                    onClick = { expanded = false; change(option) })
+            }
+        }
     }
 }
 

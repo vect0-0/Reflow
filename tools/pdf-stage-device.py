@@ -65,7 +65,9 @@ if len(summary['shelf_process_cold_total_ms']) == 3:
 summary['time_note'] = 'am start -S -W TotalTime to launch activity, not PDF first pixel or interaction readiness'
 ok = True
 for module in modules:
-    result = run(adb, module, args.report/f'{module}-tests.txt', args.test_class)
+    # HandsetUiCheck requires explicit opt-in, including when selected by class or method.
+    extra = ("-e", "stageHandset", "ui") if module == "app" else ()
+    result = run(adb, module, args.report/f'{module}-tests.txt', args.test_class, extra=extra)
     summary['suites'][module] = result
     ok = ok and result['ok']
     (args.report/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')

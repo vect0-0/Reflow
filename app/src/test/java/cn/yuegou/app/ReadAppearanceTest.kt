@@ -5,10 +5,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReadAppearanceTest {
-    @Test fun newInstallUsesOriginal() {
+    @Test fun newInstallUsesWarmWhiteWithoutLosingExplicitWarmPreference() {
         val prefs = migrateAppearance(emptyPreferences(), true)
         assertNull(prefs[themeKey])
-        assertEquals(ReadAppearance(ReadTheme.ORIGINAL, true), prefs.readAppearance())
+        assertEquals(ReadAppearance(ReadTheme.PROOF, true), prefs.readAppearance())
     }
 
     @Test fun migratesExplicitDarkAndLightRegardlessOfCurrentSystem() {
@@ -28,15 +28,15 @@ class ReadAppearanceTest {
         assertEquals(result, migrateAppearance(result, true))
     }
 
-    @Test fun fourThemesPreservePdfColorsAndIndependentWarmth() {
-        assertEquals(listOf("原色", "校样", "河谷远征", "掌机存档"), ReadTheme.entries.map { it.label })
+    @Test fun existingThemeIdsSurviveAndNightHasIndependentWarmth() {
+        assertEquals(listOf("ORIGINAL", "PROOF", "QUEST", "PIXEL", "NIGHT"), ReadTheme.entries.map { it.name })
         for (theme in ReadTheme.entries) {
             val prefs = preferencesOf(themeKey to theme.name)
             val original = prefs.readAppearance()
             assertEquals(theme, original.theme)
             val style = original.displayStyle
             assertEquals(0, style.pageOverlay)
-            assertNull(style.pageTones)
+            if (theme == ReadTheme.ORIGINAL) assertNull(style.pageTones) else assertNotNull(style.pageTones)
             assertEquals(style.copy(pageOverlay = 0x2effac48), original.copy(warm = true).displayStyle)
         }
     }

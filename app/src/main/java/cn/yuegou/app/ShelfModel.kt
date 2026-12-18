@@ -8,7 +8,7 @@ import java.text.Collator
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
-internal enum class ShelfSort(val label: String) { RECENT("最近阅读"), NAME_ASC("名称 ↑"), NAME_DESC("名称 ↓"), MODIFIED("修改时间"), ADDED("最近加入") }
+internal enum class ShelfSort(val label: String) { RECENT("最近阅读"), ADDED("最近加入"), MODIFIED("修改时间"), NAME_ASC("名称升序"), NAME_DESC("名称降序") }
 internal enum class ShelfSection(val label: String) { RECENT("全部"), ALL("未分类"), STARS("收藏") }
 internal enum class NoteKind(val label: String) { ALL("全部类型"), NOTE("个人笔记"), HIGHLIGHT("仅高亮") }
 
@@ -46,6 +46,7 @@ internal class ShelfModel(private val state: SavedStateHandle) : ViewModel() {
     var topicNotes by androidx.compose.runtime.mutableStateOf(false)
     var searchOpen by androidx.compose.runtime.mutableStateOf(emptySet<Int>())
     var noteFilter by androidx.compose.runtime.mutableStateOf(NoteFilter())
+    var groupByBook by androidx.compose.runtime.mutableStateOf(false)
     val query get() = searches[tab]
     fun search(value: String) { searches[tab].value = value }
     fun visit(section: ShelfSection) { state["section"] = section }

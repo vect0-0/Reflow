@@ -149,7 +149,7 @@ class ReaderAuditTest {
             reader.recreate()
             val restored = device.wait(Until.hasObject(By.clazz("android.widget.EditText").text(text)), timeout)
             val plainReader = device.hasObject(By.descStartsWith("PDF 原页"))
-            val shelf = device.hasObject(By.text("打开 PDF"))
+            val shelf = device.hasObject(By.desc("装扮文库"))
             assertTrue("Draft editor missing after same-process recreation: plainReader=$plainReader shelf=$shelf committedRows=${db(f.id).size}", restored)
         }
     }
@@ -223,7 +223,8 @@ class ReaderAuditTest {
     private fun output(reader: ActivityScenario<MainActivity>) {
         chrome(reader)
         requireNotNull(device.wait(Until.findObject(By.desc("更多")),timeout)).click()
-        click("分享、导出与转换")
+        click("分享或导出")
+        shown("输出版本")
     }
 
     @Test fun lastSavedVersionIgnoresPendingHighlight() = Fixture().use { f ->
@@ -241,10 +242,10 @@ class ReaderAuditTest {
             touch(reader, f.rects.last(), true, replaced = original)
             pdfAction("PDF 高亮")
             output(reader)
-            click("输出上次保存的版本")
-            shown("分享已保存编辑副本")
+            click("已保存副本")
+            shown("分享副本")
             assertEquals("按",db(f.id).single().quote)
-            click("关闭")
+            requireNotNull(device.wait(Until.findObject(By.desc("关闭")),timeout)).click()
             shown("保存副本")
         }
     }
@@ -254,11 +255,15 @@ class ReaderAuditTest {
             touch(reader, f.rects.first(), true)
             pdfAction("PDF 高亮")
             output(reader)
-            click("保存并输出")
-            shown("PDF 文件工具")
+            click("保存当前修改并输出")
+            assertTrue(db(f.id).isEmpty())
+            click("导出副本")
             rows(f.id, "Save failed to publish one annotation") { it.size == 1 }
+            assertTrue(device.wait(Until.hasObject(By.pkg(java.util.regex.Pattern.compile(".*\\.documentsui")).depth(0)), timeout))
+            device.pressBack()
+            shown("已取消，未导出文件")
             val original = device.hasObject(By.text("分享原件"))
-            val edited = device.hasObject(By.text("分享已保存编辑副本"))
+            val edited = device.hasObject(By.text("分享副本"))
             assertTrue("Save-and-output lost its choice: shareOriginal=$original shareEdited=$edited; annotation is committed", edited && !original)
         }
     }

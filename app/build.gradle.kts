@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.plugin.compose
 android {
  namespace = "cn.yuegou.app"
  compileSdk = 36
- defaultConfig { minSdk = 26; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"; applicationId = "cn.yuegou.app"; targetSdk = 36; versionCode = 5; versionName = "2.1" }
+ defaultConfig { minSdk = 26; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"; applicationId = "cn.yuegou.app"; targetSdk = 36; versionCode = 6; versionName = "2.1.1" }
  buildFeatures { compose = true }
  buildTypes {
      release {

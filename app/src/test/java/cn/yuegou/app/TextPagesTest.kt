@@ -8,6 +8,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TextPagesTest {
+    @Test fun formulaSourceIsNotReparsedAsMarkdown() {
+        val source = "x_i_j + a*b*c + \\{z\\}"
+        val block = TextBlock(source,0,0,false,TextKind.MATH,1)
+        val row = block.project(BookFormat.MARKDOWN)
+        assertEquals(source,row.text)
+        assertEquals(source.indexOf("z"),row.source(row.text.indexOf("z")))
+    }
+
     @Test fun immersivePrefetchCoversTheWholeWindowAndKeepsTheRowBudget() {
         assertEquals(27, firstWindowLines(720, 1f))
         assertEquals(15, firstWindowLines(720, 2f))

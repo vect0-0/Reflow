@@ -97,7 +97,7 @@ class StageRegistrationUi {
             scenario.onActivity { activity ->
                 activity.setContent { FileTools(library, book, {}, edited, preferSaved = true) }
             }
-            click("导出已保存编辑副本")
+            click("导出副本")
             val pkg=find(By.pkg(Pattern.compile(".*\\.documentsui")).depth(0)).applicationPackage
             if (entry(base) == null) {
                 if (entry("Download") != null) openEntry("Download") else {
@@ -117,7 +117,7 @@ class StageRegistrationUi {
                 }
                 SystemClock.sleep(150)
             }
-            find(By.textStartsWith("已导出已保存编辑副本"));click("原件");click("分享原件")
+            find(By.textStartsWith("已导出已保存编辑副本"));click("导入原件");click("分享原件")
             if (!device.wait(Until.hasObject(By.text("Stage PDF QA")), 3000)) {
                 val x = device.displayWidth / 2
                 device.swipe(x, device.displayHeight * 8 / 10, x, device.displayHeight / 10, 28)

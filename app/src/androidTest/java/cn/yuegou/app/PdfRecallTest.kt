@@ -14,7 +14,6 @@ import androidx.test.uiautomator.Until
 import cn.yuegou.engine.PdfContentSession
 import cn.yuegou.engine.PdfView
 import cn.yuegou.storage.Book
-import cn.yuegou.storage.Library
 import cn.yuegou.storage.PersonalNote
 import cn.yuegou.storage.PdfPosition
 import kotlinx.coroutines.runBlocking
@@ -27,7 +26,8 @@ import java.util.UUID
 class PdfRecallTest {
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val app = inst.targetContext
-    private val library = Library(app)
+    @get:org.junit.Rule val catalog = HandsetReaderRule()
+    private val library get() = catalog.library
     private val device = UiDevice.getInstance(inst)
     private fun node(label: String) = requireNotNull(device.wait(Until.findObject(By.text(label)), 12000)) { label }
     private fun await(label: String, probe: () -> Boolean) {
@@ -45,10 +45,20 @@ class PdfRecallTest {
         return null
     }
 
-    private inner class Fixture : Closeable {
+    private inner class Fixture(paper: Boolean = false) : Closeable {
         val file = File.createTempFile("recall", ".pdf", File(app.cacheDir,"finished-outputs").apply { mkdirs() })
         val book: Book
         init {
+            if (paper) {
+                val sample = File(app.cacheDir.canonicalFile,"v21-measure/A00-paper.pdf")
+                check(sample.length() == 61337L && sample.canonicalFile == sample)
+                sample.inputStream().use { input -> file.outputStream().use { input.copyTo(it) } }
+            } else generate()
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fixtures", file, file.name)
+            book = runBlocking { library.collect(uri) }
+            if (paper) check(book.id == "9587a94f6674844bb4396a8244f6bf3bc28ecae1e026472a6043e29e0145bc18")
+        }
+        private fun generate() {
             val paint = Paint().apply { textSize = 17f }
             val doc = PdfDocument()
             try {
@@ -63,20 +73,21 @@ class PdfRecallTest {
                 }
                 file.outputStream().use { doc.writeTo(it) }
             } finally { doc.close() }
-            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fixtures", file, file.name)
-            book = runBlocking { library.collect(uri) }
         }
         override fun close() { library.remove(book.id); file.delete() }
     }
 
     @Test fun samePagePanReopensAtOriginalCropAndScale() {
-        Fixture().use { a ->
+        val paper = InstrumentationRegistry.getArguments().getString("stageHandset") == "reader" &&
+            InstrumentationRegistry.getArguments().getString("sample") == "paper.pdf"
+        Fixture(paper).use { a ->
+            val endX = if (paper) .78f else .74f
             val position = PdfPosition(42, 2.5f, .61f, .42f, .08f, .06f, .96f, .91f, "free")
             library.markOpened(a.book)
             library.progress(a.book, position)
             ActivityScenario.launch(MainActivity::class.java).use { activity ->
                 fun openAt(x: Float) {
-                    requireNotNull(device.wait(Until.findObject(By.descStartsWith("继续阅读：")), 12000)).click()
+                    requireNotNull(device.wait(Until.findObject(By.desc("继续阅读：" + a.book.name)), 12000)).click()
                     await("Page 42 viewport was not restored") {
                         var ok = false
                         activity.onActivity { host ->
@@ -87,6 +98,10 @@ class PdfRecallTest {
                                 val left = view.pageToScreen(42, position.left, position.top)!!
                                 val right = view.pageToScreen(42, position.right, position.bottom)!!
                                 ok = kotlin.math.abs((right.x - left.x) - view.width * 2.5f) <= 1f
+                                if (paper && x == endX) {
+                                    val formula = view.pageToScreen(42,577f / 612f,.5f)!!
+                                    ok = ok && formula.x in 0f..view.width.toFloat() && formula.y in 0f..view.height.toFloat()
+                                }
                             }
                         }
                         ok
@@ -95,13 +110,13 @@ class PdfRecallTest {
                 openAt(.61f)
                 activity.onActivity { host ->
                     val view = requireNotNull(pdf(host.window.decorView))
-                    view.restoreViewport(requireNotNull(view.captureViewport()).copy(x = .74f))
+                    view.restoreViewport(requireNotNull(view.captureViewport()).copy(x = endX))
                 }
                 await("Same-page motion did not update SQLite") {
-                    library.pdfPosition(a.book)?.let { kotlin.math.abs(it.x - .74f) < .001f } == true
+                    library.pdfPosition(a.book)?.let { kotlin.math.abs(it.x - endX) < .001f } == true
                 }
                 device.pressBack()
-                openAt(.74f)
+                openAt(endX)
             }
         }
     }
@@ -122,7 +137,7 @@ class PdfRecallTest {
             ActivityScenario.launch(MainActivity::class.java).use { activity ->
                 fun locate() {
                     node(note.body)
-                    node("查看原文").click()
+                    requireNotNull(device.wait(Until.findObject(By.desc("查看原文")),12000)).click()
                     node("临时查阅 · 续读仍在第 42 页")
                     await("Did not reveal the second occurrence") {
                         var found = false
@@ -144,6 +159,17 @@ class PdfRecallTest {
                 assertEquals(position, library.pdfPosition(before))
                 assertEquals(b.book.id, library.list().first().id)
                 locate()
+                // Re-select the same note without leaving this temporary reader.
+                activity.onActivity { host ->
+                    val reader = requireNotNull(pdf(host.window.decorView))
+                    reader.jump(8)
+                    assertEquals(8, reader.captureViewport()?.page)
+                    reader.performClick()
+                }
+                requireNotNull(device.wait(Until.findObject(By.desc("本书笔记")), 12000)).click()
+                locate()
+                assertEquals(position, library.pdfPosition(before))
+                assertEquals(b.book.id, library.list().first().id)
                 node("从这里继续读").click()
                 await("Explicit resume did not take over") {
                     library.list().first().let { it.id == a.book.id && it.page == 7 }

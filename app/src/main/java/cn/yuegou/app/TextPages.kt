@@ -29,7 +29,7 @@ internal data class ParagraphModel(
 }
 
 internal fun TextBlock.project(format: BookFormat) = when {
-    format == BookFormat.TXT -> ReadLine(text,continues=continues)
+    format == BookFormat.TXT || kind == TextKind.MATH -> ReadLine(text,continues=continues)
     kind == TextKind.CODE || kind == TextKind.FENCE || kind == TextKind.TABLE ->
         ReadLine(text,horizontal=true,continues=continues)
     else -> TextDocument.markdown(text,continues)

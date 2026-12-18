@@ -4,6 +4,57 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TextDocumentTest {
+    @Test fun backticksAndEscapesCannotConsumeTheNextFormula() {
+        val source = "示例 `\$`、`\$x\$`、\\\$5，**\$a*b*c\$** / \$y_i\$"
+        val row = TextDocument.markdown(source)
+        assertEquals("示例 \$、\$x\$、\$5，\$a*b*c\$ / \$y_i\$", row.text)
+        assertEquals(listOf("\$a*b*c\$", "\$y_i\$"), row.marks.filter { it.kind == InlineMark.Kind.MATH }
+            .map { row.text.substring(it.start,it.end) })
+        assertFalse(row.marks.any { it.kind == InlineMark.Kind.ITALIC })
+        assertEquals(2, row.marks.count { it.kind == InlineMark.Kind.CODE })
+        assertEquals(1, row.marks.count { it.kind == InlineMark.Kind.BOLD })
+        val doc = TextDocument(1) { row }
+        val found = doc.search("a*b*c").single()
+        assertEquals(source.indexOf("a*b*c"),found.start)
+        assertEquals("a*b*c",doc.selection(found))
+    }
+
+    @Test fun markdownTableSourceExamplesRemainDistinctFromPreview() {
+        val source = "| `~~直径~~` | ~~***直径***~~ | `\\*原文\\*` | \\*原文\\* | `` `pi` `` |"
+        val row = TextDocument.markdown(source)
+        assertEquals("| ~~直径~~ | 直径 | \\*原文\\* | *原文* | `pi` |",row.text)
+        for (kind in listOf(InlineMark.Kind.STRIKE,InlineMark.Kind.BOLD,InlineMark.Kind.ITALIC)) {
+            val mark = row.marks.single { it.kind == kind }
+            assertEquals("直径",row.text.substring(mark.start,mark.end))
+        }
+        for (i in row.text.indices) {
+            assertEquals(row.text[i],source[row.source(i)])
+            assertEquals(i,row.display(row.source(i)))
+        }
+        assertEquals("下一行",TextDocument.markdown("下一行\\").text)
+        assertEquals("分块\\",TextDocument.markdown("分块\\",continues=true).text)
+        val rowWithMath = "| 分数 | `\$\\frac{a+b}{2}\$` | \$\\frac{a+b}{2}\$ |"
+        val table = TextDocument.open(rowWithMath,true)[1]
+        val math = table.marks.single { it.kind == InlineMark.Kind.MATH }
+        assertEquals(rowWithMath.lastIndexOf("\$\\frac"),table.source(math.start))
+        assertEquals("\$\\frac{a+b}{2}\$",table.text.substring(math.start, math.end))
+        assertTrue(table.horizontal)
+    }
+
+    @Test fun linkLabelsKeepDestinationsAndSourceCoordinates() {
+        val source = "看 [**参考**](https://example.org/a) 和 <https://example.org/b>。"
+        val row = TextDocument.markdown(source)
+        assertEquals("看 参考 和 https://example.org/b。",row.text)
+        val links = row.marks.filter { it.kind == InlineMark.Kind.LINK }
+        assertEquals(listOf("https://example.org/a","https://example.org/b"),links.map { it.url })
+        assertEquals(listOf("参考","https://example.org/b"),links.map { row.text.substring(it.start,it.end) })
+        val doc = TextDocument(1) { row }
+        val found = doc.search("参考").single()
+        assertEquals(source.indexOf("参考"),found.start)
+        assertEquals("参考",doc.selection(found))
+        assertTrue(TextDocument.markdown("`[^sample]`").marks.none { it.kind == InlineMark.Kind.LINK })
+    }
+
     @Test fun pausedMatchIteratorRetainsOverlapsAndDoesNotRevisitThePrefix() {
         val loaded = IntArray(2002)
         val doc = TextDocument(2002) { page ->

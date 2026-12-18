@@ -18,8 +18,10 @@ for variant, filename in [('debug', 'app-debug.apk'), ('release', 'app-release-u
     manifest = subprocess.check_output([tools/'aapt', 'dump', 'xmltree', apk, 'AndroidManifest.xml'], text=True)
     if "package: name='cn.yuegou.app'" not in info or "sdkVersion:'26'" not in info:
         raise SystemExit(f'{variant}: unexpected package/minSdk')
-    if "versionName='2.1'" not in info or "android.permission.INTERNET" not in manifest:
-        raise SystemExit(f'{variant}: expected v2.1 offline fetching capability')
+    if "versionName='2.1.1'" not in info or "versionCode='6'" not in info:
+        raise SystemExit(f'{variant}: expected v2.1.1 (6)')
+    if "android.permission.INTERNET" not in manifest:
+        raise SystemExit(f'{variant}: missing offline fetching capability')
     if any('android.permission.' + p in manifest for p in
            ['MANAGE_EXTERNAL_STORAGE', 'WRITE_EXTERNAL_STORAGE', 'READ_EXTERNAL_STORAGE', 'READ_MEDIA_']):
         raise SystemExit(f'{variant}: unexpected storage permission')

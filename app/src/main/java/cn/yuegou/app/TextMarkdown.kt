@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -17,6 +18,10 @@ import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -61,53 +66,102 @@ internal fun TextContents(s: ReadingText, doc: TextDocument, bookmarks: List<Int
             s.source.headingPages().filter { ensureActive(); it >= offset }.take(201).map { it to doc[it] }.toList()
         }
     }
-    var page by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest=close,title={ Text("目录与位置") },text={
-        val rows = headings
-        LazyColumn {
-                item {
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        OutlinedTextField(page,{ page = it.filter(Char::isDigit).take(10) },
-                            Modifier.weight(1f), label = { Text("段落 1–${doc.size}") }, singleLine = true,
-                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                        TextButton(enabled = (page.toIntOrNull() ?: 0) in 1..doc.size,
-                            onClick = { s.jump(TextLocation(page.toInt())); close() }) { Text("前往") }
-                    }
-                }
-                if (offset == 1 && bookmarks.isNotEmpty()) {
-                    item { Text("书签", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall) }
-                    items(bookmarks.size) { index ->
-                        val number = bookmarks[index]
-                        TextButton(onClick = { s.jump(TextLocation(number)); close() }) { Text("第 ${number} 段") }
-                    }
-                    item { HorizontalDivider() }
-                }
-                if (offset == 1 && unmapped.isNotEmpty()) {
-                    item { Text("原文已更新，以下书签无法准确定位",style=MaterialTheme.typography.titleSmall) }
-                    items(unmapped.size) { i ->
-                        val (revision,page) = unmapped[i]
-                        Text("版本 $revision · 原第 $page 段", Modifier.padding(vertical=6.dp),
-                            color=MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    item { HorizontalDivider() }
-                }
-                if (rows == null) item { CircularProgressIndicator() }
-                else if (rows.isEmpty() && s.book.format != BookFormat.TXT) item { Text("未找到标题") }
-                else items(minOf(200,rows.size)) { i ->
-                    val (p,line) = rows[i]
-                    Text(line.text, Modifier.fillMaxWidth().clickable { s.jump(TextLocation(p)); close() }
-                        .padding(start=(12 * (line.heading-1).coerceAtLeast(0)).dp,top=12.dp,bottom=12.dp),
-                        maxLines=2,overflow=TextOverflow.Ellipsis)
-                }
+    val current = s.list.firstVisibleItemIndex + 1
+    var page by remember { mutableStateOf(current.toString()) }
+    var tab by remember { mutableIntStateOf(if (s.book.format == BookFormat.TXT) 1 else 0) }
+    fun navigate(p: Int) {
+        s.jump(TextLocation(p))
+        close()
+    }
+    UiSheet("文档导航", close, scroll = false, footer = {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Glyph(R.drawable.lc_book_open)
+            Text("跳转到段落", Modifier.weight(1f).padding(horizontal = 10.dp), style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(page,{ page = it.filter(Char::isDigit).take(10) },
+                Modifier.widthIn(min = 66.dp, max = 92.dp), singleLine = true,
+                isError = page.isNotEmpty() && (page.toIntOrNull() ?: 0) !in 1..doc.size,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Go),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = {
+                    page.toIntOrNull()?.takeIf { it in 1..doc.size }?.let(::navigate)
+                }))
+            Text(" / ${doc.size}", Modifier.widthIn(max = 94.dp), style = MaterialTheme.typography.bodySmall)
+            ReaderIcon(R.drawable.lc_chevron_right, "前往", { navigate(page.toInt()) },
+                enabled = (page.toIntOrNull() ?: 0) in 1..doc.size)
         }
-    }, dismissButton={
-        if (offsets.isNotEmpty()) TextButton(onClick={ offset=offsets.last(); offsets=offsets.dropLast(1) }) { Text("上一组") }
-        if ((headings?.size ?: 0) > 200) TextButton(onClick={
-            offsets = offsets + offset
-            offset = requireNotNull(headings)[200].first
-        }) { Text("下一组") }
-    },confirmButton={ TextButton(onClick=close) { Text("关闭") } })
+    }) {
+        UiSegments(listOf("目录", "书签"), tab) { tab = it }
+        Spacer(Modifier.height(10.dp))
+        val rows = headings
+        if (tab == 1) LazyColumn(Modifier.heightIn(max = 408.dp)) {
+            if (bookmarks.isEmpty() && unmapped.isEmpty()) item { Text("尚无书签", Modifier.padding(vertical = 18.dp)) }
+            items(bookmarks.size) { index ->
+                val p = bookmarks[index]
+                val snippet by produceState("", p) {
+                    s.attempt { value = withContext(Dispatchers.IO) { doc[p].text.take(90) } }
+                }
+                UiActionRow(R.drawable.lc_bookmark, "第 $p 段", snippet, chevron = true) { navigate(p) }
+            }
+            if (unmapped.isNotEmpty()) {
+                item { Text("原文已更新，以下书签无法准确定位",style=MaterialTheme.typography.titleSmall) }
+                items(unmapped.size) { i ->
+                    val (revision,number) = unmapped[i]
+                    Text("版本 $revision · 原第 $number 段", Modifier.padding(vertical=6.dp),
+                        color=MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        } else if (rows == null) CircularProgressIndicator()
+        else if (rows.isEmpty()) Text("未找到标题", Modifier.padding(vertical = 18.dp))
+        else key(offset) {
+            val active = rows.indexOfLast { it.first <= current }
+            val folded = remember { mutableStateMapOf<Int, Boolean>() }
+            val shown = buildList {
+                var hiddenDepth = Int.MAX_VALUE
+                for (i in 0 until minOf(200,rows.size)) {
+                    val depth = rows[i].second.heading
+                    if (depth > hiddenDepth) continue
+                    hiddenDepth = if (folded[i] == true) depth else Int.MAX_VALUE
+                    add(i)
+                }
+            }
+            LazyColumn(Modifier.heightIn(max = 408.dp)) {
+                items(shown.size) { rowIndex ->
+                    val i = shown[rowIndex]
+                    val (p,line) = rows[i]
+                    val colors = MaterialTheme.colorScheme
+                    val expanded = folded[i] != true
+                    val children = i + 1 < rows.size && rows[i+1].second.heading > line.heading
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .background(if (i == active) colors.primaryContainer else Color.Transparent)
+                        .clickable { navigate(p) }.padding(start = (14 * (line.heading - 1).coerceIn(0,5)).dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (children) IconButton({ folded[i] = expanded },
+                            Modifier.rotate(if (expanded) 90f else 0f)) {
+                            Glyph(R.drawable.lc_chevron_right, if (expanded) "折叠" else "展开")
+                        } else Spacer(Modifier.width(14.dp))
+                        Text(line.text, Modifier.weight(1f).padding(vertical=8.dp),
+                            fontWeight = if (i == active) FontWeight.Bold else FontWeight.Normal,
+                            color = if (i == active) colors.primary else colors.onSurface,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(p.toString(), Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                item {
+                    Row {
+                        if (offsets.isNotEmpty()) TextButton(onClick = {
+                            offset = offsets.last()
+                            offsets = offsets.dropLast(1)
+                        }) { Text("上一组") }
+                        if (rows.size > 200) TextButton(onClick = {
+                            offsets = offsets + offset
+                            offset = rows[200].first
+                        }) { Text("下一组") }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -207,7 +261,7 @@ private val texCommand = Regex("""\\[a-zA-Z]+""")
 private val allowedCommands = """
     alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi rho sigma
     tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega frac tfrac
-    dfrac sqrt sum prod int iint oint lim min max sup inf log ln exp sin cos tan sininfty infty times cdot
+    dfrac sqrt sum prod int iint oint lim min max sup inf det log ln exp sin cos tan sininfty infty times cdot
     div pm mp le ge leq geq neq approx equiv propto sim partial nabla to rightarrow leftarrow Rightarrow
     Leftarrow leftrightarrow forall exists in notin subset supset subseteq supseteq cup cap emptyset
     left right langle rangle lvert rvert vert Vert text mathrm mathbf mathit mathcal mathbb operatorname
@@ -262,28 +316,34 @@ internal fun FormulaLine(s: ReadingText, page: Int, styled: AnnotatedString, mod
     val px = with(density) { style.fontSize.toPx() }
     val width = LocalConfiguration.current.screenWidthDp
     val drawables by key(model,style,px,width) {
-        produceState<List<android.graphics.Bitmap?>?>(null) {
+        val cached = remember {
+            if (group > 0) s.pages.formulas.get(FormulaKey(body.trim().trim('$'),px,width,style)) else null
+        }
+        produceState<List<android.graphics.Bitmap>?>(cached?.let { listOf(it) }) {
+            if (value != null) return@produceState
             value = withContext(mathWorker) {
                 var remaining = ReaderMemory.FORMULA_BYTES
                 spans.map { mark ->
                     ensureActive()
                     val formula = (if (group > 0) body else line.text.substring(mark.start,mark.end)).trim().trim('$')
                     val bitmap = s.pages.formulas.render(FormulaKey(formula,px,width,style),remaining)
-                        ?: return@withContext null
+                        ?: return@withContext emptyList()
                     remaining -= bitmap.allocationByteCount
                     bitmap
                 }
             }
         }
     }
-    val images = drawables ?: return false
-    if (images.any { it == null }) return false
+    // A temporary source row above the viewport would consume a short backward
+    // scroll and collapse on the next frame. Only expand the group on failure.
+    val images = drawables ?: return group > 0 && page != group
+    if (images.isEmpty()) return false
     if (group > 0 && page != group) return true
     val inline = mutableMapOf<String,InlineTextContent>()
     val result = buildAnnotatedString {
         var start = 0
         for ((i,span) in spans.withIndex()) {
-            val drawable = requireNotNull(images[i])
+            val drawable = images[i]
             append(styled.subSequence(start,span.start))
             val id = i.toString()
             appendInlineContent(id,line.text.substring(span.start,span.end))
@@ -339,7 +399,7 @@ internal fun TextPicture(s: ReadingText, url: String, alt: String, local: LocalP
         }
     }
     val path = resolved ?: return
-    val width = (LocalConfiguration.current.screenWidthDp - 32).coerceAtLeast(1)
+    val width = (LocalConfiguration.current.screenWidthDp - 44).coerceAtLeast(1)
     val height = if (local != null && local.width > 0 && local.height > 0)
         (width.toFloat() * local.height / local.width).coerceIn(1f,500f).dp else null
     val target = with(LocalDensity.current) { maxOf(width.dp,height ?: 500.dp).roundToPx().coerceAtLeast(1) }

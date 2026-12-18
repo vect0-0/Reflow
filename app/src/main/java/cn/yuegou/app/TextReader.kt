@@ -19,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -69,7 +70,7 @@ internal data class TypographyDraft(val size: Int, val spacing: Int, val mono: B
 internal class ReadingText(val book: Book, val library: Library, reference: PersonalNote?) : ViewModel() {
     lateinit var source: TextIndex
     lateinit var pages: TextPages
-    val visible = mutableStateMapOf<Int,ReadLine>()
+    val visible = mutableStateMapOf<Int,ParagraphModel>()
     private val memory = ReaderMemory.register {
         TextIndex.trimStructures()
         if (::pages.isInitialized) pages.trim()
@@ -101,6 +102,7 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
                 val index = requireNotNull(loaded)
                 source = index
                 pages = models
+                if (target == null) revealFormulaSource(first, models.cached(first))
                 indexReady = index.complete
                 document = TextDocument(index.size) { page -> models.cached(page)?.line ?: index[page].project(book.format) }
                 if (!indexReady) viewModelScope.launch {
@@ -180,7 +182,7 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
         val layout = layouts[page]
         val line = layout?.getLineForVerticalPosition(list.firstVisibleItemScrollOffset.toFloat())
         val offset = if (line != null) layout.getLineStart(line) else 0
-        val row = visible[page] ?: return stable ?: TextLocation(book.page,book.offset)
+        val row = visible[page]?.line ?: return stable ?: TextLocation(book.page,book.offset)
         return TextLocation(page,row.source(offset.coerceAtMost(row.text.length)))
     }
 
@@ -243,8 +245,16 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
         search = null
     }
 
+    private fun revealFormulaSource(page: Int, model: ParagraphModel?) {
+        val block = model?.block ?: return
+        if (block.kind == TextKind.MATH && block.group in 1 until page) rawFormula = block.group
+    }
+
     fun resume() {
         if (!canResume || search?.editing == true) return
+        // The selected source line must not collapse when the temporary highlight disappears.
+        val page = list.firstVisibleItemIndex + 1
+        revealFormulaSource(page, visible[page])
         scan?.cancel()
         external = false
         origin = null
@@ -310,6 +320,7 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     val chrome by s.tools.flow.collectAsState()
     var menu by remember { mutableStateOf(false) }
     var bookMarkBusy by remember { mutableStateOf(false) }
+    var seeking by remember { mutableStateOf(false) }
     var style by remember { mutableStateOf(false) }
     var contents by remember { mutableStateOf(false) }
     var convert by remember { mutableStateOf(false) }
@@ -357,7 +368,7 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     }
     BackHandler { close() }
     val hold = style || menu || contents || convert || s.selection != null || s.edit != null ||
-        s.showNotes || s.link != null || s.error != null || bookMarkBusy || WindowInsets.isImeVisible
+        s.showNotes || s.link != null || s.error != null || bookMarkBusy || seeking || WindowInsets.isImeVisible
     LaunchedEffect(chrome.bars, hold, s.tools.activity.collectAsState().value) {
         if (!chrome.bars || hold) return@LaunchedEffect
         delay(3000)
@@ -400,7 +411,7 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
             s.list.scrollToItem(where.page - 1)
         // A precomposed row is not a successful navigation until the target enters the viewport.
         val row = snapshotFlow {
-            s.visible[where.page]?.takeIf {
+            s.visible[where.page]?.line?.takeIf {
                 s.list.layoutInfo.visibleItemsInfo.any { it.index == where.page - 1 }
             }
         }.filterNotNull().first()
@@ -429,6 +440,10 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
             val next = if (direction > 0) page + 1 + screen else page
             if (ReaderMemory.prefetchAllowed) s.attempt {
                 withContext(Dispatchers.IO) {
+                    // After resume or a jump, the row just above the viewport may be a
+                    // collapsed Markdown delimiter rather than a full-height placeholder.
+                    if (book.format != BookFormat.TXT && direction > 0 && page > 0 && s.pages.cached(page) == null)
+                        s.pages.prepare(page, -1, 16, currentCoroutineContext(), true)
                     s.pages.prepare(next,direction,screen.coerceAtLeast(16),currentCoroutineContext(),true)
                 }
             }
@@ -447,25 +462,35 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     fun bookmark(page: Int, marked: Boolean) {
         if (bookMarkBusy) return
         bookMarkBusy = true
+        snack.currentSnackbarData?.dismiss()
+        suspend fun set(enabled: Boolean) {
+            try {
+                readingMarks.setBookmark(book.id, page, enabled)
+                bookmarks = if (!enabled) bookmarks - page else (bookmarks + page).sorted()
+            } finally { bookMarkBusy = false }
+        }
         act {
             try {
-                readingMarks.setBookmark(book.id, page, !marked)
-                bookmarks = if (marked) bookmarks - page else (bookmarks + page).sorted()
+                set(!marked)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) {
                 if (snack.showSnackbar("书签保存失败", "重试", duration = SnackbarDuration.Short) ==
-                    SnackbarResult.ActionPerformed) {
-                    readingMarks.setBookmark(book.id, page, !marked)
-                    bookmarks = readingMarks.bookmarks(book.id)
-                }
-            } finally { bookMarkBusy = false }
+                    SnackbarResult.ActionPerformed) bookmark(page,marked)
+                return@act
+            }
+            val message = if (marked) "第 $page 段已移除书签" else "第 $page 段已加入书签"
+            if (snack.showSnackbar(message, "撤销", duration = SnackbarDuration.Short) ==
+                SnackbarResult.ActionPerformed && !bookMarkBusy) {
+                bookMarkBusy = true
+                set(marked)
+            }
         }
     }
     Box(Modifier.fillMaxSize()) {
         if (doc == null) {
             if (s.error == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
         } else {
-            LazyColumn(state = s.list, contentPadding = PaddingValues(horizontal = 16.dp),
+            LazyColumn(state = s.list, contentPadding = PaddingValues(horizontal = 22.dp),
                 modifier = Modifier.fillMaxSize().readingGestures(s)) {
                 items(doc.size) { index ->
                     val page = index + 1
@@ -508,19 +533,12 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
                         onNavigate = { contents = true }, onBookmark = { bookmark(page,marked) },
                         onNotes = { s.showNotes = true }, onSettings = { style = true },
                         canBookmark = s.indexReady && !bookMarkBusy && !s.temporary, canNote = s.indexReady,
-                        canSearch = s.pending == null,
+                        canSearch = s.pending == null, current = page, total = doc.size,
+                        onSeek = { s.jump(TextLocation(it)) }, onSeeking = { seeking = it },
                         backLabel = if (s.temporary) "返回" else "返回书架",
                         bookmarkLabel = if (marked) "取消第 ${page} 段书签" else "添加第 ${page} 段书签",
                         settingsLabel = "阅读排版", onNewNote = { act { s.edit = s.note() } }
                     )
-                    Box(Modifier.align(Alignment.TopEnd).padding(top = 48.dp)) {
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            DropdownMenuItem(text = { Text("格式转换") }, enabled = s.indexReady, onClick = {
-                                menu = false
-                                convert = true
-                            })
-                        }
-                    }
                 }
                 s.temporary -> Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 4.dp) {
                     Column {
@@ -540,11 +558,33 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
                 }
                 else -> PositionHint(s)
             }
-            SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
+            SnackbarHost(snack, Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = if (chrome.bars || s.temporary) 116.dp else 0.dp))
         }
     }
     s.link?.let { TextLink(s,it) }
     if (contents && doc != null) TextContents(s, doc, bookmarks) { contents = false }
+    if (menu && doc != null) UiSheet("文档工具", { menu = false }) {
+        val format = when (book.format) {
+            BookFormat.TXT -> "TXT"
+            BookFormat.WEB -> "网页快照"
+            else -> "Markdown"
+        }
+        Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Glyph(if (book.format == BookFormat.WEB) R.drawable.lc_globe else R.drawable.lc_file_text)
+            Column(Modifier.padding(start = 12.dp)) {
+                Text(book.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text("$format · ${doc.size} 段", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        HorizontalDivider()
+        UiActionRow(R.drawable.lc_file_code, "格式转换", when (book.format) {
+            BookFormat.TXT -> "PDF、MD"
+            BookFormat.WEB -> "PDF、MD、TXT"
+            else -> "PDF、HTML、TXT"
+        }, chevron = true, enabled = s.indexReady) { menu = false; convert = true }
+    }
     if (convert && doc != null) ConvertDialog(book, s.pages.file, close = { convert = false })
     if (s.showNotes) BookNotes(book, library, onReference = { note ->
         s.showNotes = false
@@ -553,26 +593,34 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     s.edit?.let { note ->
         NoteEditor(book, library, note) { s.edit = null; s.selection = null; s.extending = false; act { s.refresh() } }
     }
-    if (style) AlertDialog(onDismissRequest = ::finishStyle, title = { Text("阅读排版") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text("字号 $size")
+    if (style) UiSheet("阅读设置", ::finishStyle, done = true) {
+        val colors = MaterialTheme.colorScheme
+        Text("文字大小", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("小", style = MaterialTheme.typography.labelMedium)
             Slider(size.toFloat(), onValueChange = { value ->
                 preview(TypographyDraft(value.toInt(),spacing,mono))
-            }, valueRange = 14f..30f, steps = 15, onValueChangeFinished = ::saveStyle)
-            Text("行距 $spacing%")
-            Slider(spacing.toFloat(), onValueChange = { value ->
-                preview(TypographyDraft(size,value.toInt(),mono))
-            }, valueRange = 120f..220f, steps = 9, onValueChangeFinished = ::saveStyle)
-            AppearanceButton()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("等宽字体",Modifier.weight(1f))
-                Switch(mono,onCheckedChange = { value ->
-                    preview(TypographyDraft(size,spacing,value))
-                    saveStyle()
-                })
-            }
+            }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                valueRange = 14f..30f, steps = 15, onValueChangeFinished = ::saveStyle)
+            Text("$size sp", style = MaterialTheme.typography.labelLarge)
+            Text("大", Modifier.padding(start = 12.dp))
         }
-    }, confirmButton = { TextButton(onClick = ::finishStyle) { Text("完成") } })
+        Text("行距", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 10.dp))
+        val options = remember { (listOf(140,160,180,200) + spacing).distinct().sorted() }
+        UiSegments(options.map { "${it / 100f} 倍" }, options.indexOf(spacing)) { index ->
+            preview(TypographyDraft(size,options[index],mono))
+            saveStyle()
+        }
+        PaperOptions(pdf = false)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 12.dp)) {
+            Text("等宽字体",Modifier.weight(1f))
+            Switch(mono,onCheckedChange = { value ->
+                preview(TypographyDraft(size,spacing,value))
+                saveStyle()
+            })
+        }
+    }
     s.error?.let { message ->
         AlertDialog(onDismissRequest = { s.error = null }, text = { Text(message) }, confirmButton = {
             if (s.indexFailed) TextButton(onClick = { s.error = null; back() }) { Text("返回书架") }
@@ -639,7 +687,7 @@ private fun BoxScope.SelectionTools(s: ReadingText, selected: TextLocation,
         val last = rows.lastOrNull()
         fun lineY(page: Int, source: Int, bottom: Boolean): Int? {
             val layout = s.layouts[page] ?: return null
-            val line = s.visible[page] ?: return null
+            val line = s.visible[page]?.line ?: return null
             val offset = (line.display(source) - if (bottom) 1 else 0).coerceAtLeast(0)
             val row = layout.getLineForOffset(offset)
             return (if (bottom) layout.getLineBottom(row) else layout.getLineTop(row)).toInt()
@@ -649,10 +697,7 @@ private fun BoxScope.SelectionTools(s: ReadingText, selected: TextLocation,
             (lineY(selected.endPage,selected.end,true) ?: last.size) else info.viewportEndOffset
         IntOffset(0,toolbarTop(top,bottom,info.viewportEndOffset,height,16.dp.roundToPx()))
     }.onSizeChanged { height = it.height }, shape = MaterialTheme.shapes.medium, shadowElevation = 4.dp) {
-        Row(Modifier.widthIn(max = 360.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = copy, modifier = Modifier.weight(1f)) { Text("复制") }
-            TextButton(onClick = highlight, enabled = s.indexReady, modifier = Modifier.weight(1f)) { Text("高亮") }
-            TextButton(onClick = note, enabled = s.indexReady, modifier = Modifier.weight(1.3f)) { Text("记笔记") }
+        SelectionActions(copy, highlight.takeIf { s.indexReady }, note.takeIf { s.indexReady }) {
             Box {
                 Action(R.drawable.lc_ellipsis_vertical, "更多选文操作") { menu = true }
                 DropdownMenu(menu,{ menu=false }) {
@@ -678,7 +723,8 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
     val target = s.target?.part(page,line)
     val color = MaterialTheme.colorScheme
     val highlights = s.marks
-    val styled = remember(model,selection,target,highlights,color) { buildAnnotatedString {
+    val dark = LocalReadAppearance.current.theme.dark
+    val styled = remember(model,selection,target,highlights,color,dark) { buildAnnotatedString {
         append(line.text)
         for (span in line.marks) {
             val style = when(span.kind) {
@@ -686,6 +732,7 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
                 InlineMark.Kind.ITALIC -> SpanStyle(fontStyle=FontStyle.Italic)
                 InlineMark.Kind.CODE -> SpanStyle(fontFamily=FontFamily.Monospace,background=color.surfaceVariant)
                 InlineMark.Kind.MATH -> SpanStyle(fontFamily=FontFamily.Serif)
+                InlineMark.Kind.STRIKE -> SpanStyle(textDecoration=TextDecoration.LineThrough)
                 else -> SpanStyle(color=color.primary,textDecoration=TextDecoration.Underline)
             }
             addStyle(style,span.start,span.end)
@@ -698,9 +745,10 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
         fun mark(range: TextRange?, style: SpanStyle) {
             if (range != null && !range.collapsed) addStyle(style,range.min,range.max)
         }
-        for (note in highlights.on(page)) mark(note.part(page,line),SpanStyle(background=color.tertiary.copy(alpha=.24f)))
-        mark(target,SpanStyle(background=color.primary,color=color.onPrimary))
-        mark(selection,SpanStyle(background=color.primary.copy(alpha=.24f)))
+        val ink = if (dark) Color(0xff554324) else Color(0xffffedb1)
+        for (note in highlights.on(page)) mark(note.part(page,line),SpanStyle(background=ink))
+        mark(target,SpanStyle(background=if (dark) Color(0xff76551d) else Color(0xffffdd80),color=color.onSurface))
+        mark(selection,SpanStyle(background=ink, color = color.onSurface))
     } }
     val scale = when (line.heading) { 0 -> size; 1 -> size + 8; 2 -> size + 5; else -> size + 2 }
     val x = if (line.horizontal) rememberScrollState() else null
@@ -712,7 +760,7 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
         }
     }
     DisposableEffect(page) {
-        s.visible[page] = line
+        s.visible[page] = model
         onDispose { s.layouts.remove(page); s.visible.remove(page) }
     }
     fun select(from: Int, to: Int) {
@@ -732,7 +780,11 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
     }
 
     val style = TextStyle(color = color.onSurface, fontSize = scale.sp, lineHeight = (scale * spacing / 100f).sp,
-        fontFamily = if (line.horizontal || mono) FontFamily.Monospace else FontFamily.Default,
+        fontFamily = when {
+            line.horizontal || mono -> FontFamily.Monospace
+            line.heading > 0 -> FontFamily.SansSerif
+            else -> FontFamily.Serif
+        },
         fontWeight = if (line.heading > 0) FontWeight.Bold else FontWeight.Normal)
     if (block.kind == TextKind.TABLE && !block.continues && block.lineOffset == 0 && line.text.count { it == '|' } <= 96) {
         TableRow(s,block,styled,style,selection,::select)

@@ -14,11 +14,13 @@ import org.junit.Test
 import org.junit.Assert.*
 
 class LibraryUiTest {
+    @get:org.junit.Rule val catalog = HandsetReaderRule()
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val ctx = inst.targetContext
     private val device = UiDevice.getInstance(inst)
     private fun node(by: BySelector) = requireNotNull(device.wait(Until.findObject(by),12000)) { by.toString() }
     private fun savedStyle() = runBlocking { ctx.settings.data.first().libraryStyle() }
+
 
     private fun openDecor(expected: LibraryStyle) {
         node(By.text(expected.name))
@@ -29,8 +31,7 @@ class LibraryUiTest {
     }
 
     private fun checkSkin(skin: Skin) {
-        node(By.pkg(ctx.packageName).hasChild(By.text(skin.title))
-            .hasChild(By.clazz("android.widget.RadioButton").checked(true)))
+        node(By.checked(true).hasChild(By.text(skin.title)))
     }
 
     private fun checkShelf(expected: LibraryStyle) {
@@ -120,7 +121,7 @@ class LibraryUiTest {
     }
 
     @Test fun inlineSearchKeepsBannerAndFavoriteFilter() {
-        val library = Library(ctx)
+        val library = catalog.library
         val item = library.addLink("https://example.org/" + java.util.UUID.randomUUID(),"SearchTarget")
         try {
             library.setFavorite(item.id,true)
@@ -156,9 +157,9 @@ class LibraryUiTest {
             ActivityScenario.launch(MainActivity::class.java).use {
                 val cover = By.desc("继续阅读：" + book.name)
                 node(cover).longClick()
-                node(By.text("资料操作"))
+                node(By.text("改显示名"))
                 device.pressBack()
-                assertTrue(device.wait(Until.gone(By.text("资料操作")),4000))
+                assertTrue(device.wait(Until.gone(By.text("改显示名")),4000))
                 node(By.text("第 1 段")).click()
                 node(By.text("原文位置"))
                 device.pressBack()
@@ -172,7 +173,7 @@ class LibraryUiTest {
     }
 
     @Test fun switchingFromTopicBooksToNotesExitsMultiSelect() {
-        val library = Library(ctx)
+        val library = catalog.library
         val topic = library.addTopic("课题" + java.util.UUID.randomUUID().toString().take(4))
         val link = library.addLink("https://example.org/" + java.util.UUID.randomUUID(), "课题资料", setOf(topic.id))
         try {
@@ -181,16 +182,25 @@ class LibraryUiTest {
                 node(By.desc("添加分类或资料"))
                 node(By.desc("搜索")).click()
                 node(By.clazz("android.widget.EditText")).text = topic.name
-                node(By.desc("打开分类：" + topic.name)).click()
+                node(By.clazz("android.widget.EditText").text(topic.name))
+                device.waitForIdle()
+                val target = By.desc("打开分类：" + topic.name)
+                try { node(target).click() }
+                catch (_: StaleObjectException) { node(target).click() }
+                node(By.desc("分类资料"))
+                assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")), 4000))
                 node(By.text(topic.name))
                 node(By.text(link.name)).longClick()
                 node(By.text("移出本分类"))
                 node(By.desc("分类笔记")).click()
-                node(By.text("导出笔记"))
+                node(By.desc("导出笔记"))
                 assertFalse(device.hasObject(By.text("移出本分类")))
                 node(By.desc("分类资料")).click()
                 node(By.text(link.name))
                 assertFalse(device.hasObject(By.text("加入分类")))
+                node(By.desc("返回")).click()
+                node(By.text("未分类"))
+                assertFalse(device.hasObject(By.desc("分类资料")))
             }
         } finally {
             library.remove(link.id)
@@ -210,29 +220,70 @@ class LibraryUiTest {
             library.saveNote(PersonalNote(book.id,1,0,body = "排除在外"))
             ActivityScenario.launch(MainActivity::class.java).use { activity ->
                 node(By.text("笔记")).click()
-                node(By.text("笔记 · 2"))
-                node(By.text("筛选笔记")).click()
+                node(By.text("2 条记录"))
+                node(By.desc("查看原文"))
+                assertFalse(device.hasObject(By.text("查看原文")))
+                node(By.desc("筛选笔记")).click()
+                node(By.desc("关闭筛选"))
+                device.waitForIdle()
                 node(By.text("仅高亮")).click()
-                node(By.text("资料 · 笔记范围")).click()
-                node(By.text("应用")).click()
-                node(By.text("笔记 · 1"))
+                node(By.desc("资料 · 笔记范围")).click()
+                node(By.text("查看 1 条笔记")).click()
+                node(By.text("已筛选 · 1 条"))
                 assertFalse(device.hasObject(By.text("排除在外")))
-                assertFalse(device.hasObject(By.desc("导出笔记")))
-                node(By.text("导出笔记")).click()
-                node(By.text("范围：资料 · 笔记范围 / 仅高亮"))
-                node(By.text("去重后 1 条 · Markdown 明文"))
+                assertEquals(1,device.findObjects(By.desc("导出笔记")).size)
+                node(By.desc("导出笔记")).click()
+                node(By.desc("范围：资料 · 笔记范围 / 仅高亮"))
+                node(By.desc("去重后 1 条 · Markdown 明文"))
                 activity.recreate()
-                node(By.text("范围：资料 · 笔记范围 / 仅高亮"))
+                node(By.desc("范围：资料 · 笔记范围 / 仅高亮"))
                 node(By.desc("关闭导出")).click()
                 node(By.desc("清除仅高亮")).click()
-                node(By.text("笔记 · 2"))
-                node(By.text("导出笔记")).click()
-                node(By.text("范围：资料 · 笔记范围"))
-                node(By.text("去重后 2 条 · Markdown 明文"))
+                node(By.text("已筛选 · 2 条"))
+                node(By.desc("导出笔记")).click()
+                node(By.desc("范围：资料 · 笔记范围"))
+                node(By.desc("去重后 2 条 · Markdown 明文"))
             }
         } finally {
             library.remove(book.id)
             source.delete()
+        }
+    }
+
+    @Test fun anchoredSortAndTopicChangesSurviveCancelledRemoval() {
+        val library = Library(ctx)
+        val token = java.util.UUID.randomUUID().toString()
+        val a = library.addTopic("搜索实验" + token.take(4))
+        val b = library.addTopic("数据结构" + token.take(4))
+        val book = library.addLink("https://example.org/$token", "图索引实验", setOf(a.id))
+        val sort = stringPreferencesKey("shelfSort")
+        val old = runBlocking { ctx.settings.data.first()[sort] }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                node(By.desc("排序")).click()
+                node(By.text("名称升序")).click()
+                assertTrue(device.wait(Until.gone(By.text("名称升序")), 4000))
+                device.waitForIdle()
+                assertEquals(ShelfSort.NAME_ASC.name,runBlocking { ctx.settings.data.first()[sort] })
+                node(By.desc("更多操作：" + book.name)).click()
+                node(By.text("管理分类")).click()
+                node(By.text("应用 · 已选 1 个分类"))
+                node(By.text(b.name)).click()
+                node(By.text("应用 · 已选 2 个分类")).click()
+                node(By.desc("更多操作：" + book.name)).click()
+                node(By.text("从书架移除")).click()
+                node(By.text("确认移除"))
+                node(By.text("取消")).click()
+                node(By.desc("更多操作：" + book.name))
+                val saved = library.list().single { it.itemId == book.itemId }
+                assertEquals(setOf(a.id,b.id),saved.topicIds)
+                assertEquals(0L,saved.lastOpened)
+            }
+        } finally {
+            library.remove(book.id)
+            library.deleteTopic(a.id)
+            library.deleteTopic(b.id)
+            runBlocking { ctx.settings.edit { if (old == null) it.remove(sort) else it[sort] = old } }
         }
     }
 
@@ -244,12 +295,16 @@ class LibraryUiTest {
         val library = Library(ctx)
         try {
             ActivityScenario.launch<MainActivity>(intent).use {
-                node(By.textContains("仅链接"))
+                node(By.text("仅记录网址，不下载网页内容。"))
                 assertNull(library.list().find { b -> b.url==url })
                 node(By.text("添加网址"))
-                node(By.text("下载离线副本")).click()
-                val action = node(By.text("保存离线")).visibleCenter
-                assertTrue(node(By.desc("确认收集")).visibleBounds.contains(action.x, action.y))
+                node(By.clazz("android.widget.EditText").text(url))
+                node(By.text("保存离线")).click()
+                node(By.text("确认后下载网页内容，下载失败仍保留链接。"))
+                val action = node(By.desc("确认收集")).visibleBounds
+                assertTrue(device.findObjects(By.text("保存离线")).any {
+                    action.contains(it.visibleCenter.x, it.visibleCenter.y)
+                })
                 assertFalse(device.hasObject(By.text("保存链接")))
                 assertNull(library.list().find { b -> b.url==url })
                 node(By.text("仅保存链接")).click()
