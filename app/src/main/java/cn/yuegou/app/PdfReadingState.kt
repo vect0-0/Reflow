@@ -21,7 +21,8 @@ internal class PdfReadingState(private val library: Library, private val book: B
     var error by mutableStateOf<String?>(null)
         private set
     val reference = mutableStateOf(initial)
-    var resolvedReference: String? = null
+    var resolvedReference by mutableStateOf<String?>(null)
+    var searchStartHighlight: ContentSelection? = null
     val preview = mutableStateOf<ContentSelection?>(null)
     val editor = mutableStateOf<PersonalNote?>(null)
     val searchOrigin = mutableStateOf<Pair<PdfRegion, ReaderViewport>?>(null)

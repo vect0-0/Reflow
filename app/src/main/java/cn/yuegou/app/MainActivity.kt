@@ -187,7 +187,7 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
     }
     var pendingPassword by remember { mutableStateOf<Pair<Uri?,String?>?>(null) }
     var badPassword by remember { mutableStateOf(false) }
-    fun open(uri: Uri?, id: String?, password: CharArray? = null) = runTask {
+    fun open(uri: Uri?, id: String?, password: CharArray? = null, note: PersonalNote? = null) = runTask {
         ReaderPerf.mark("dispatch")
         val generation = authorization.get()
         val openJob = currentCoroutineContext().job
@@ -201,16 +201,14 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
         if (book.encrypted) ReaderPerf.mark("unlock_done")
         pendingPassword = null
         // Reopening can repair text blocks and remap or invalidate the selected note.
-        val selected = incoming.note
-        if (selected != null && selected.revision != book.revision) {
+        val reference = if (note != null && note.revision != book.revision) {
             refreshBooks()
-            incoming.note = withContext(Dispatchers.IO) { book.lookupNote(selected.id, library.notes(book.id)) }
-            if (incoming.note == null) {
+            withContext(Dispatchers.IO) { book.lookupNote(note.id, library.notes(book.id)) } ?: run {
                 error = "原文位置已失效，无法跳转"
                 return@runTask
             }
-        }
-        prepared = if (book.format == BookFormat.PDF && !book.encrypted && !book.readOnlyOriginal && incoming.note == null) {
+        } else note
+        prepared = if (book.format == BookFormat.PDF && !book.encrypted && !book.readOnlyOriginal && reference == null) {
             val start = System.nanoTime()
             withContext(Dispatchers.IO) {
                 PreparedPdf(PdfWorkspace.open(ctx,book),library.pdfPosition(book))
@@ -220,7 +218,9 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                 !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))) return@runTask
         active = book
         changedReaders.add(book.id)
-        val mode = if (incoming.note != null) "lookup" else "normal"
+        // Only an accepted open may change the lookup target; a second tap can be ignored by runTask.
+        incoming.note = reference
+        val mode = if (reference != null) "lookup" else "normal"
         nav.navigate("read/${book.id}/$mode") { popUpTo("shelf") }
         clearSession()
         if (book.encrypted) {
@@ -228,11 +228,11 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
         }
         // Start the initial indexed read while the destination is composing. The
         // navigation entry owns the same model and closes it even on a quick back.
-        if (book.format != BookFormat.PDF && mode == "normal") {
+        if (book.format != BookFormat.PDF) {
             val destination = nav.currentBackStackEntry ?: return@runTask
             if (destination.arguments?.getString("id") == book.id) {
                 ViewModelProvider.create(destination, viewModelFactory {
-                    initializer { ReadingText(book, library, null) }
+                    initializer { ReadingText(book, library, reference) }
                 })[ReadingText::class].open(ctx.resources.configuration)
             }
         }
@@ -309,13 +309,13 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                             topics = topics, notes = notes, notesEpoch = notesEpoch,
                             onNotes = { epoch, rows -> if (epoch == notesEpoch) notes = rows },
                             decor = decor, mutate = ::mutate,
-                            reference = { incoming.note = it; open(null,it.bookId) },
+                            reference = { open(null, it.bookId, note = it) },
                             pick = { target ->
                                 incoming.target = target
                                 picker.launch(arrayOf("application/pdf","text/plain","text/markdown","text/x-markdown","application/octet-stream"))
                             },
                             addLink = { incoming.collecting = it },
-                            open = { incoming.note = null; open(null, it.id) },
+                            open = { open(null, it.id) },
                             remove = ::removeBook,
                             favorite = { id, enabled -> mutate { library.setFavorite(id, enabled) } },
                         )
@@ -344,7 +344,9 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                             Unit
                         } }
                         if (book.format == BookFormat.PDF) Reader(book, library, null, registerLeaveGuard = register, reference = ref, prepared = prepared, protectedSession = protectedSession) { leave() }
-                        else Box(Modifier.fillMaxSize().safeDrawingPadding()) { TextReader(book, library, ref, register) { leave() } }
+                        else Box(Modifier.fillMaxSize().windowInsetsPadding(
+                            WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                        )) { TextReader(book, library, ref, register) { leave() } }
                     }
                     else if (book?.encrypted == true) LaunchedEffect(id) { if (nav.currentBackStackEntry?.id == entry.id) { leave(); open(null,id) } }
                     else if (loaded) LaunchedEffect(id) { leave() }
@@ -371,7 +373,7 @@ private fun Reflow(activity: ComponentActivity, library: Library, incoming: Inbo
                 text = { Text(book.name + " · " + where) },
                 confirmButton = { TextButton({ incoming.saved = null }) { Text("完成") } },
                 dismissButton = { if (book.format != BookFormat.LINK) TextButton({
-                    incoming.saved = null; incoming.note = null; open(null, book.id)
+                    incoming.saved = null; open(null, book.id)
                 }) { Text("打开") } })
         }
         pendingPassword?.let { request ->

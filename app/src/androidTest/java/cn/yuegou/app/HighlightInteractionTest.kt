@@ -115,15 +115,20 @@ class HighlightInteractionTest {
         }
     }
 
+    private fun pdfAction(label: String) {
+        requireNotNull(device.wait(Until.findObject(By.desc("PDF 标记")), timeout)).click()
+        click(label)
+    }
+
     private fun shown(label: String) = assertTrue("Missing: $label; foreground=${device.currentPackageName}", device.wait(Until.hasObject(By.text(label)), timeout))
 
     private fun db(id: String) = runBlocking { store.page(id, 1) }
 
     private fun stageColor(reader: ActivityScenario<MainActivity>, r: ContentRect, color: String) {
         touch(reader,r,true)
-        click("PDF 高亮")
+        pdfAction("PDF 高亮")
         touch(reader,r)
-        description("更改标记颜色").click()
+        pdfAction("更改标记颜色")
         description("$color，").click()
         assertTrue(device.wait(Until.gone(By.descStartsWith("$color，")), timeout))
     }
@@ -137,8 +142,8 @@ class HighlightInteractionTest {
         val previous = config.waitForIdleTimeout
         try {
             config.setWaitForIdleTimeout(minOf(previous, 200L))
-            if (!device.hasObject(By.text("适合宽度"))) touch(reader,blank)
-            shown("适合宽度")
+            if (!device.wait(Until.hasObject(By.desc("阅读设置")), 400)) touch(reader,blank)
+            assertTrue("Reader tools missing: " + device.currentPackageName, device.wait(Until.hasObject(By.desc("阅读设置")), timeout))
             action()
         } finally {
             config.setWaitForIdleTimeout(previous)
@@ -155,7 +160,7 @@ class HighlightInteractionTest {
             val both = rows(f.id,"Expected both independent highlights after save") { it.size == 2 }
             val target = both.single { it.quote.contains("按") }; assertEquals(0x668BC34A,target.color)
             val other = both.single { it.quote.contains("跨") }; assertEquals(0x6642A5F5,other.color)
-            touch(reader,a); description("更改标记颜色").click(); description("粉红，").click()
+            touch(reader,a); pdfAction("更改标记颜色"); description("粉红，").click()
             chrome(reader) {
                 assertEquals(both, db(f.id))
                 click("保存副本")
@@ -165,7 +170,7 @@ class HighlightInteractionTest {
             assertEquals(target.copy(color=0x66F06292, updatedAt=pink.updatedAt), pink)
             assertEquals(other,recolored.single { it.id == other.id })
             // Long-press again rather than tap: this must identify the existing A, not add a new A.
-            touch(reader,a,true); click("取消 PDF 高亮")
+            touch(reader,a,true); pdfAction("取消 PDF 高亮")
             assertEquals(recolored, db(f.id))
             device.pressBack(); click("继续阅读")
             assertTrue("Leave prompt did not close", device.wait(Until.gone(By.text("保存并离开")), timeout))
@@ -180,8 +185,8 @@ class HighlightInteractionTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use { reopened ->
             description("继续阅读：").click()
-            touch(reopened,a); shown("适合宽度")
-            touch(reopened,b); description("更改标记颜色").click(); description("天蓝，当前颜色")
+            touch(reopened,a); assertTrue(device.wait(Until.hasObject(By.desc("阅读设置")), timeout))
+            touch(reopened,b); pdfAction("更改标记颜色"); description("天蓝，当前颜色")
             assertEquals(listOf(untouched),db(f.id))
         }
     }
@@ -207,7 +212,7 @@ class HighlightInteractionTest {
 
     @Test fun nativeCommentSurvivesIndependentHighlightRemoval() = Fixture().use { f ->
         f.launch().use { reader ->
-            val r=f.rects.first();touch(reader,r,true);click("PDF 高亮");touch(reader,r,true);click("写 PDF 批注")
+            val r=f.rects.first();touch(reader,r,true);pdfAction("PDF 高亮");touch(reader,r,true);pdfAction("写 PDF 批注")
             val fields=By.clazz("android.widget.EditText")
             await("Expected only comment input") { device.findObjects(fields).singleOrNull() }.text="Please review"
             // The IME can move the dialog between locating the button and dispatching its tap.
@@ -225,7 +230,7 @@ class HighlightInteractionTest {
             assertFalse(device.hasObject(By.text("写回复")))
             assertFalse(device.hasObject(By.text("更改署名")))
             click("关闭")
-            touch(reader,r,true);click("取消 PDF 高亮")
+            touch(reader,r,true);pdfAction("取消 PDF 高亮")
             chrome(reader) { click("保存副本") }
             rows(f.id,"Native comment was lost or highlight survived") { all ->
                 all.singleOrNull()?.let { it.kind=="discussion" && it.author==null && it.body=="Please review" } == true
@@ -233,8 +238,8 @@ class HighlightInteractionTest {
             // The committed row precedes the new review layer. Let the old bar
             // close before tapping the new paper for a fresh toolbar interval.
             assertTrue("Save still pending", device.wait(Until.gone(By.text("保存副本")), timeout))
-            assertTrue("Saved reader did not settle", device.wait(Until.gone(By.text("适合宽度")), timeout))
-            chrome(reader) { click("返回书架") }
+            assertTrue("Saved reader did not settle", device.wait(Until.gone(By.desc("阅读设置")), timeout))
+            chrome(reader) { description("返回书架").click() }
             description("继续阅读：" + f.name).click()
             description("查看未署名的批注").click(); shown("Please review")
         }
@@ -256,14 +261,14 @@ class HighlightInteractionTest {
             val before = location()
             chrome(reader)
             assertEquals(before, location())
-            assertTrue(device.wait(Until.gone(By.text("适合宽度")), 5000))
+            assertTrue(device.wait(Until.gone(By.desc("阅读设置")), 5000))
             assertEquals(before, location())
         }
     }
 
     @Test fun backWithUnfinishedNotePreservesTextUntilDecision() = Fixture().use { f ->
         f.launch().use { reader ->
-            touch(reader,f.rects.first(),true); click("写 PDF 批注")
+            touch(reader,f.rects.first(),true); pdfAction("写 PDF 批注")
             val note = "unfinished note"
             val field = By.clazz("android.widget.EditText")
             val editor = await("New-comment editor was not ready") { device.findObjects(field).lastOrNull() }
@@ -284,7 +289,7 @@ class HighlightInteractionTest {
             description("添加资料")
             description("继续阅读：").click(); description("查看${saved.author ?: "未署名"}的批注").click()
             shown(note); click("关闭")
-            chrome(reader) { click("返回书架") }
+            chrome(reader) { description("返回书架").click() }
             description("继续阅读："); Unit
             assertEquals(listOf(saved),db(f.id))
         }

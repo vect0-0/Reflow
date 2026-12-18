@@ -1,10 +1,36 @@
 package cn.yuegou.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PdfLayoutTest {
     private val layout = PdfLayout(doubleArrayOf(2.0, .5, 1.25), 8.0)
+
+    @Test fun tileSlotsUseLocalRowsEvenBeyondIntRange() {
+        val first = Int.MAX_VALUE.toLong() + 20
+        val tiles = PdfTileRange(4096, 3..5, first..first + 1)
+        assertEquals(6, tiles.size)
+        assertEquals(0, tiles.slot(3, first))
+        assertEquals(2, tiles.slot(5, first))
+        assertEquals(3, tiles.slot(3, first + 1))
+        assertEquals(5, tiles.slot(5, first + 1))
+        // Offscreen tiles must not wrap to the previous/next visible row.
+        assertEquals(-1, tiles.slot(2, first + 1))
+        assertEquals(-1, tiles.slot(6, first))
+        assertEquals(-1, tiles.slot(3, first - 1))
+        assertEquals(-1, tiles.slot(5, first + 2))
+    }
+
+    @Test fun publishedRangeOnlyCoversFullyContainedTilesAtTheSameResolution() {
+        val tiles = PdfTileRange(4096, 3..5, 10L..12L)
+        assertTrue(tiles.covers(tiles))
+        assertTrue(tiles.covers(tiles.copy(cols = 4..5, rows = 10L..11L)))
+        assertFalse(tiles.covers(tiles.copy(rows = 11L..13L)))
+        assertFalse(tiles.covers(tiles.copy(cols = 2..4)))
+        assertFalse(tiles.covers(tiles.copy(level = 8192)))
+    }
 
     @Test fun mixedPagesShareEdgesWithJumpAndHitTesting() {
         val w = 400.0

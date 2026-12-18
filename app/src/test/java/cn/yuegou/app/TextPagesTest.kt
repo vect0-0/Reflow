@@ -8,6 +8,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TextPagesTest {
+    @Test fun immersivePrefetchCoversTheWholeWindowAndKeepsTheRowBudget() {
+        assertEquals(27, firstWindowLines(720, 1f))
+        assertEquals(15, firstWindowLines(720, 2f))
+        assertEquals(4, firstWindowLines(0, 1f))
+        assertEquals(96, firstWindowLines(4096, .5f))
+    }
+
     @Test fun formulaBudgetRejectsOversizeOrExhaustedRows() {
         val limit = 2 * 1024 * 1024
         assertEquals(true, formulaFits(1024,512,limit))

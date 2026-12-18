@@ -45,7 +45,7 @@ import kotlinx.coroutines.*
 import ru.noties.jlatexmath.JLatexMathDrawable
 
 @Composable
-internal fun TextContents(s: ReadingText, doc: TextDocument, close: () -> Unit) {
+internal fun TextContents(s: ReadingText, doc: TextDocument, bookmarks: List<Int>, close: () -> Unit) {
     val context = LocalContext.current.applicationContext
     var unmapped by remember { mutableStateOf(emptyList<Pair<Long,Int>>()) }
     LaunchedEffect(s) {
@@ -61,12 +61,28 @@ internal fun TextContents(s: ReadingText, doc: TextDocument, close: () -> Unit) 
             s.source.headingPages().filter { ensureActive(); it >= offset }.take(201).map { it to doc[it] }.toList()
         }
     }
-    AlertDialog(onDismissRequest=close,title={ Text("目录") },text={
+    var page by remember { mutableStateOf("") }
+    AlertDialog(onDismissRequest=close,title={ Text("目录与位置") },text={
         val rows = headings
-        when {
-            rows == null -> CircularProgressIndicator()
-            rows.isEmpty() && unmapped.isEmpty() -> Text("未找到标题")
-            else -> LazyColumn {
+        LazyColumn {
+                item {
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        OutlinedTextField(page,{ page = it.filter(Char::isDigit).take(10) },
+                            Modifier.weight(1f), label = { Text("段落 1–${doc.size}") }, singleLine = true,
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                        TextButton(enabled = (page.toIntOrNull() ?: 0) in 1..doc.size,
+                            onClick = { s.jump(TextLocation(page.toInt())); close() }) { Text("前往") }
+                    }
+                }
+                if (offset == 1 && bookmarks.isNotEmpty()) {
+                    item { Text("书签", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall) }
+                    items(bookmarks.size) { index ->
+                        val number = bookmarks[index]
+                        TextButton(onClick = { s.jump(TextLocation(number)); close() }) { Text("第 ${number} 段") }
+                    }
+                    item { HorizontalDivider() }
+                }
                 if (offset == 1 && unmapped.isNotEmpty()) {
                     item { Text("原文已更新，以下书签无法准确定位",style=MaterialTheme.typography.titleSmall) }
                     items(unmapped.size) { i ->
@@ -76,13 +92,14 @@ internal fun TextContents(s: ReadingText, doc: TextDocument, close: () -> Unit) 
                     }
                     item { HorizontalDivider() }
                 }
-                items(minOf(200,rows.size)) { i ->
+                if (rows == null) item { CircularProgressIndicator() }
+                else if (rows.isEmpty() && s.book.format != BookFormat.TXT) item { Text("未找到标题") }
+                else items(minOf(200,rows.size)) { i ->
                     val (p,line) = rows[i]
                     Text(line.text, Modifier.fillMaxWidth().clickable { s.jump(TextLocation(p)); close() }
                         .padding(start=(12 * (line.heading-1).coerceAtLeast(0)).dp,top=12.dp,bottom=12.dp),
                         maxLines=2,overflow=TextOverflow.Ellipsis)
                 }
-            }
         }
     }, dismissButton={
         if (offsets.isNotEmpty()) TextButton(onClick={ offset=offsets.last(); offsets=offsets.dropLast(1) }) { Text("上一组") }
@@ -96,10 +113,9 @@ internal fun TextContents(s: ReadingText, doc: TextDocument, close: () -> Unit) 
 @Composable
 internal fun TextLink(s: ReadingText, url: String) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     if (url.startsWith('#')) {
-        TextButton(onClick = {
-            scope.launch {
+        LaunchedEffect(url) {
+            try {
                 s.attempt {
                     val target = Uri.decode(url.drop(1)).lowercase()
                     val results = withContext(Dispatchers.IO) {
@@ -117,15 +133,22 @@ internal fun TextLink(s: ReadingText, url: String) {
                     val page = requireNotNull(results.singleOrNull()) { "锚点不存在或不唯一" }
                     s.jump(TextLocation(page))
                 }
-            }
-        }) { Text(if (url.startsWith("#^")) "查看脚注" else "前往标题") }
+            } finally { s.link = null }
+        }
     } else {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return
-        if (uri.scheme?.lowercase() !in setOf("http","https") || uri.host == null || uri.userInfo != null) return
-        TextButton(onClick = {
-            try { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) }
-            catch (_: Exception) { s.error = "没有可打开该网址的应用" }
-        }) { Text("打开 ${uri.host}",maxLines=1,overflow=TextOverflow.Ellipsis) }
+        val uri = runCatching { URI(url) }.getOrNull()
+        if (uri?.scheme?.lowercase() !in setOf("http","https") || uri?.host == null || uri.userInfo != null) {
+            LaunchedEffect(url) { s.error = "不支持打开此链接"; s.link = null }
+            return
+        }
+        AlertDialog(onDismissRequest = { s.link = null }, title = { Text("打开外部链接？") },
+            text = { Text(uri.host) },
+            confirmButton = { TextButton(onClick = {
+                s.link = null
+                try { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) }
+                catch (_: Exception) { s.error = "没有可打开该网址的应用" }
+            }) { Text("打开") } },
+            dismissButton = { TextButton(onClick = { s.link = null }) { Text("取消") } })
     }
 }
 
@@ -175,7 +198,7 @@ internal fun TableRow(s: ReadingText, block: TextBlock, text: AnnotatedString, s
             val range = TextRange(selection.min.coerceIn(start,end)-start,selection.max.coerceIn(start,end)-start)
             val cellText = text.subSequence(start,end)
             val modifier = Modifier.width(148.dp).border(1.dp,MaterialTheme.colorScheme.outlineVariant).padding(8.dp)
-            SelectableLine(cellText,modifier,style,range,{ from,to -> select(start+from,start+to) })
+            SelectableLine(s,cellText,modifier,style,range,{ from,to -> select(start+from,start+to) })
         }
     }
 }
@@ -280,14 +303,24 @@ internal fun FormulaLine(s: ReadingText, page: Int, styled: AnnotatedString, mod
     return true
 }
 
-private fun readBitmap(file: File, target: Int): android.graphics.Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.path,bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+private fun readBitmap(file: File, target: Int, local: LocalPicture? = null): android.graphics.Bitmap? {
+    // Immutable snapshot resources already had their bounds decoded by TextPages.load.
+    val width: Int
+    val height: Int
+    if (local != null && local.file == file && local.width > 0 && local.height > 0) {
+        width = local.width
+        height = local.height
+    } else {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path,bounds)
+        width = bounds.outWidth
+        height = bounds.outHeight
+        if (width <= 0 || height <= 0) return null
+    }
     val opts = BitmapFactory.Options().apply {
         inSampleSize = 1
-        while (maxOf(bounds.outWidth,bounds.outHeight)/inSampleSize > target ||
-            (bounds.outWidth.toLong() / inSampleSize) * (bounds.outHeight / inSampleSize) > 2_000_000)
+        while (maxOf(width,height)/inSampleSize > target ||
+            (width.toLong() / inSampleSize) * (height / inSampleSize) > 2_000_000)
             inSampleSize *= 2
     }
     return BitmapFactory.decodeFile(file.path,opts)
@@ -316,7 +349,7 @@ internal fun TextPicture(s: ReadingText, url: String, alt: String, local: LocalP
         produceState(cache.get(path to target)) {
             if (value == null) value = withContext(imageWorkers) {
                 try {
-                    if (!path.isFile) null else readBitmap(path,target)?.also { cache.put(path to target,it) }
+                    if (!path.isFile) null else readBitmap(path,target,local)?.also { cache.put(path to target,it) }
                 } catch (_: OutOfMemoryError) { cache.evictAll(); null }
             }
             complete = true

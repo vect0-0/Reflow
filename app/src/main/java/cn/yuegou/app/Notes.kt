@@ -17,6 +17,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -28,6 +30,7 @@ import cn.yuegou.storage.Book
 import cn.yuegou.storage.BookFormat
 import cn.yuegou.storage.Library
 import cn.yuegou.storage.PersonalNote
+import cn.yuegou.storage.Topic
 import kotlinx.coroutines.*
 import java.io.IOException
 
@@ -174,13 +177,12 @@ private class EditorState : ViewModel() {
     }
 }
 
-@Composable private fun Quote(value: String) {
-    Row(verticalAlignment = Alignment.Top) {
-        Glyph(R.drawable.lc_text_quote)
-        Spacer(Modifier.width(8.dp))
-        Text(value, style = MaterialTheme.typography.bodyMedium, maxLines = 4, overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+@Composable private fun Quote(value: String, primary: Boolean = false) {
+    val line = MaterialTheme.colorScheme.primary.copy(alpha = .42f)
+    Text(value, Modifier.drawBehind { drawRect(line, size = Size(2.dp.toPx(), size.height)) }.padding(start = 10.dp),
+        style = if (primary) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium,
+        maxLines = 4, overflow = TextOverflow.Ellipsis,
+        color = if (primary) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable internal fun NoteRow(note: PersonalNote, book: Book, library: Library,
@@ -197,10 +199,19 @@ private class EditorState : ViewModel() {
     fun copy(value: String) {
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("个人笔记",value))
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp,vertical = 6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 10.dp)) {
+        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(
+            enabled = !note.highlight || note.page != null
+        ) {
+            if (note.highlight) onReference(note) else editing = true
+        }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (note.body.isNotBlank()) Text(note.body, style = MaterialTheme.typography.titleMedium,
+                maxLines = 5, overflow = TextOverflow.Ellipsis)
+            if (note.quote.isNotBlank()) Quote(note.quote, primary = note.body.isBlank())
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(source, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (note.body.isNotBlank()) Action(R.drawable.lc_copy, "复制笔记正文") { copy(note.body) }
             Box {
                 Action(R.drawable.lc_ellipsis_vertical, "笔记操作") { menu = true }
@@ -220,17 +231,9 @@ private class EditorState : ViewModel() {
                 }
             }
         }
-        Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-            if (note.highlight && note.page != null) onReference(note)
-            else if (!note.highlight) editing = true
-        }, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (note.body.isNotBlank()) Text(note.body, style = MaterialTheme.typography.titleMedium,
-                maxLines = 5, overflow = TextOverflow.Ellipsis)
-            if (note.quote.isNotBlank()) Quote(note.quote)
-        }
-        TextButton({ onReference(note) },Modifier.align(Alignment.End),enabled = note.page != null) {
-            Text(if (note.page != null) "查看原文" else "原页已移除")
-        }
+        if (note.page != null) TextButton({ onReference(note) }, Modifier.align(Alignment.End)) { Text("查看原文") }
+        else Text(if (book.format == BookFormat.PDF) "原页已移除" else "原文已更新，无法准确定位",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     HorizontalDivider()
     if (editing) NoteEditor(book,library,note) {
@@ -326,13 +329,68 @@ internal fun writeMarkdown(output: java.io.OutputStream, preview: List<String>) 
     }
 }
 
-private class ExportState : ViewModel() {
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable internal fun NoteFilterSheet(
+    current: NoteFilter, topics: List<Topic>, books: List<Book>, close: () -> Unit, apply: (NoteFilter) -> Unit
+) {
+    var draft by remember { mutableStateOf(current) }
+    val available = remember(books) { books.filter { !it.encrypted && it.format != BookFormat.LINK } }
+    ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("筛选笔记", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                Action(R.drawable.lc_x, "关闭筛选", close)
+            }
+            LazyColumn(Modifier.weight(1f, fill = false)) {
+                item {
+                    Text("类型", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NoteKind.entries.forEach { kind ->
+                            FilterChip(selected = draft.kind == kind, onClick = { draft = draft.copy(kind = kind) },
+                                label = { Text(kind.label) })
+                        }
+                    }
+                    Text("来源", style = MaterialTheme.typography.titleSmall)
+                    SourceChoice("所有来源", draft.topicId == null && draft.bookId == null) {
+                        draft = NoteFilter(kind = draft.kind)
+                    }
+                }
+                items(topics, key = { "t:" + it.id }) { topic ->
+                    SourceChoice("分类 · " + topic.name, draft.topicId == topic.id) {
+                        draft = NoteFilter(topicId = topic.id, kind = draft.kind)
+                    }
+                }
+                items(available, key = { "b:" + it.id }) { book ->
+                    SourceChoice("资料 · " + book.name, draft.bookId == book.id) {
+                        draft = NoteFilter(bookId = book.id, kind = draft.kind)
+                    }
+                }
+            }
+            Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton({ draft = NoteFilter() }) { Text("重置") }
+                Button({ apply(draft) }, Modifier.weight(1f)) { Text("应用") }
+            }
+        }
+    }
+}
+
+@Composable private fun SourceChoice(label: String, active: Boolean, choose: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = choose),
+        verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(active, choose)
+        Text(label)
+    }
+}
+
+internal class ExportState : ViewModel() {
     var snapshot by mutableStateOf<List<String>?>(null)
     var writing by mutableStateOf(false)
     var status by mutableStateOf<String?>(null)
     var preparing by mutableStateOf(false)
-    fun prepare(notes: List<PersonalNote>, books: List<Book>) {
+    var range by mutableStateOf("")
+    fun prepare(notes: List<PersonalNote>, books: List<Book>, description: String) {
         if (preparing || snapshot != null) return
+        range = description
         preparing = true
         viewModelScope.launch {
             snapshot = withContext(Dispatchers.Default) { markdownNotes(notes,books) }
@@ -358,19 +416,17 @@ private class ExportState : ViewModel() {
     }
 }
 
-@Composable internal fun ExportNotes(notes: List<PersonalNote>, books: List<Book>, close: () -> Unit) {
-    val state = viewModel { ExportState() }
+@Composable internal fun ExportNotes(state: ExportState) {
     val resolver = LocalContext.current.applicationContext.contentResolver
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) {
         state.export(resolver,it)
     }
-    LaunchedEffect(Unit) { state.prepare(notes,books) }
     val preview = state.snapshot
     val dismiss = {
         if (!state.writing && !state.preparing) {
             state.snapshot = null
             state.status = null
-            close()
+            state.range = ""
         }
     }
     Dialog(onDismissRequest = dismiss) {
@@ -382,8 +438,12 @@ private class ExportState : ViewModel() {
                 }
                 if (preview == null) LinearProgressIndicator()
                 else {
-                    Text("共 "+preview.size+" 条 · Markdown 明文",style = MaterialTheme.typography.labelLarge)
+                    Text("去重后 "+preview.size+" 条 · Markdown 明文",style = MaterialTheme.typography.labelLarge)
                     LazyColumn(Modifier.weight(1f,false)) {
+                        item {
+                            Text("范围：" + state.range, Modifier.padding(bottom = 12.dp),
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         items(preview) { text -> Text(text,style = MaterialTheme.typography.bodyMedium) }
                     }
                     state.status?.let { Text(it) }

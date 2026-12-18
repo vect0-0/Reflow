@@ -59,12 +59,13 @@ internal fun sharedLinks(text: String): List<String> =
         url.takeIf { parsed?.host != null && parsed.rawUserInfo == null && parsed.port in -1..65535 }
     }.distinct().toList()
 
-@Composable internal fun TopicChecks(topics: List<Topic>, ids: Set<String>, change: (Set<String>) -> Unit) {
+@Composable internal fun TopicChecks(topics: List<Topic>, ids: Set<String>, enabled: Boolean = true,
+    change: (Set<String>) -> Unit) {
     topics.forEach { t ->
         val checked = t.id in ids
-        Row(Modifier.fillMaxWidth().clickable { change(if (checked) ids - t.id else ids + t.id) },
+        Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { change(if (checked) ids - t.id else ids + t.id) },
             verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked, { change(if (it) ids + t.id else ids - t.id) })
+            Checkbox(checked, { change(if (it) ids + t.id else ids - t.id) }, enabled = enabled)
             Text(t.name)
         }
     }
@@ -90,6 +91,7 @@ internal fun sharedLinks(text: String): List<String> =
     var password by remember { mutableStateOf("") }
     var job by remember { mutableStateOf<Job?>(null) }
     var offline by remember { mutableStateOf<Book?>(null) }
+    var saveOffline by remember(request) { mutableStateOf(false) }
     val busy = job != null
     LaunchedEffect(uri) {
         if (uri == null) return@LaunchedEffect
@@ -109,16 +111,21 @@ internal fun sharedLinks(text: String): List<String> =
         if (merge) merging = conflict?.id
         conflict = null
         val selectedTopics = ids
+        val selectedUrl = selected
+        val selectedTitle = title.trim()
+        val selectedEncoding = encoding
+        val sourceName = source
+        val mergeId = merging
         job = scope.launch(start = CoroutineStart.LAZY) {
             val chars = if (locked) password.toCharArray() else null
             password = ""
             try {
                 val result = withContext(Dispatchers.IO) {
                     if (uri == null) {
-                        val url = requireNotNull(selected)
-                        library.addLink(url, title.trim().ifEmpty { URI(url).host }, topicIds = selectedTopics)
-                    } else library.collect(uri, chars, linkItemId = request.link?.itemId, merge = merging != null, expectedMergeId = merging,
-                        encoding = encoding, title = title.trim().takeUnless { it.isBlank() || it == source }, topicIds = selectedTopics)
+                        val url = requireNotNull(selectedUrl)
+                        library.addLink(url, selectedTitle.ifEmpty { URI(url).host }, topicIds = selectedTopics)
+                    } else library.collect(uri, chars, linkItemId = request.link?.itemId, merge = mergeId != null, expectedMergeId = mergeId,
+                        encoding = selectedEncoding, title = selectedTitle.takeUnless { it.isBlank() || it == sourceName }, topicIds = selectedTopics)
                 }
                 if (download && result.format == BookFormat.LINK) offline = result else done(result)
             } catch (e: CancellationException) { throw e }
@@ -145,7 +152,7 @@ internal fun sharedLinks(text: String): List<String> =
     }
     AlertDialog(onDismissRequest = { if (!busy) close() }, modifier = Modifier.imePadding(),
         title = {
-            val label = if (request.link != null) "关联本地文件" else if (uri == null) "仅保存链接" else "添加资料"
+            val label = if (request.link != null) "关联本地文件" else if (uri == null) "添加网址" else "添加资料"
             if (uri == null && request.text.isNotBlank()) {
                 // A shared URL is ready for review; don't let the IME cover the actions.
                 val heading = remember { FocusRequester() }
@@ -155,21 +162,22 @@ internal fun sharedLinks(text: String): List<String> =
         },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (uri == null) {
-                OutlinedTextField(address, { address = it }, label = { Text("网址或分享文字") }, maxLines = 3)
+                OutlinedTextField(address, { address = it }, label = { Text("网址或分享文字") }, maxLines = 3, enabled = !busy)
                 if (links.isEmpty()) Text("请输入有效的 HTTP(S) 网址")
                 links.forEach { url ->
-                    Row(Modifier.fillMaxWidth().clickable { selected = url }, verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(selected == url, { selected = url })
-                        Text(URI(url).host + " · 仅链接\n" + url, maxLines = 4)
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !busy && links.size > 1) { selected = url },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (links.size > 1) RadioButton(selected == url, { selected = url }, enabled = !busy)
+                        Text(URI(url).host + (if (saveOffline) " · 离线保存" else " · 仅链接") + "\n" + url,
+                            maxLines = 4, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
-            if (uri == null) TextButton({ save(false, true) }, enabled = !busy && selected != null) { Text("保存离线") }
-            else if (source.isNotBlank()) Text("格式 · " + source.substringAfterLast('.', "自动识别").uppercase())
-            OutlinedTextField(title, { title = it }, label = { Text("显示名") }, singleLine = true)
+            if (uri != null && source.isNotBlank()) Text("格式 · " + source.substringAfterLast('.', "自动识别").uppercase())
+            OutlinedTextField(title, { title = it }, label = { Text("显示名") }, singleLine = true, enabled = !busy)
             if (uri != null && source.substringAfterLast('.').lowercase() in listOf("txt","md","markdown")) {
                 Row(Modifier.horizontalScroll(rememberScrollState())) { listOf("UTF-8", "GB18030", "UTF-16LE", "UTF-16BE").forEach { name ->
-                    FilterChip(encoding == name, { encoding = name }, { Text(name) })
+                    FilterChip(encoding == name, { encoding = name }, { Text(name) }, enabled = !busy)
                 } }
                 val preview by produceState("自动识别编码", encoding) {
                     val charset = encoding ?: return@produceState
@@ -180,17 +188,34 @@ internal fun sharedLinks(text: String): List<String> =
                 Text(preview, maxLines = 5)
             }
             Text("分类", style = MaterialTheme.typography.titleSmall)
-            TopicChecks(topics, ids) { ids = it }
+            TopicChecks(topics, ids, enabled = !busy) { ids = it }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(newTopic, { newTopic = it }, Modifier.weight(1f), singleLine = true, label = { Text("新分类") })
+                OutlinedTextField(newTopic, { newTopic = it }, Modifier.weight(1f), singleLine = true,
+                    label = { Text("新分类") }, enabled = !busy)
                 TextButton({ create(newTopic.trim()) { ids = ids + it.id; newTopic = "" } },
                     enabled = newTopic.isNotBlank() && !busy) { Text("新建") }
+            }
+            if (uri == null) {
+                Text("保存方式", style = MaterialTheme.typography.titleSmall)
+                listOf(false to "仅保存链接", true to "下载离线副本").forEach { (download, label) ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .clickable(enabled = !busy) { saveOffline = download },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(saveOffline == download, { saveOffline = download }, enabled = !busy)
+                        Text(label)
+                    }
+                }
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (busy) LinearProgressIndicator()
         } },
-        confirmButton = { TextButton({ save(false) }, Modifier.semantics { contentDescription = "确认收集" }, enabled = !busy && (uri != null || selected != null)) {
-            Text(if (request.link != null) "确认关联" else if (uri == null) "保存链接" else "存到书架")
+        confirmButton = { Button({ save(false, uri == null && saveOffline) }, Modifier.semantics { contentDescription = "确认收集" }, enabled = !busy && (uri != null || selected != null)) {
+            Text(when {
+                request.link != null -> "确认关联"
+                uri != null -> "存到书架"
+                saveOffline -> "保存离线"
+                else -> "保存链接"
+            })
         } },
         dismissButton = { TextButton({ job?.cancel() ?: close() }) { Text("取消") } })
     conflict?.let { book ->

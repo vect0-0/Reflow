@@ -1,6 +1,7 @@
 package cn.yuegou.app
 
 import android.content.Intent
+import androidx.core.content.FileProvider
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ActivityScenario
@@ -131,6 +132,9 @@ class LibraryUiTest {
                 node(By.desc("更多操作：SearchTarget"))
                 assertEquals(banner,node(By.desc("装扮文库")).visibleBounds)
                 assertFalse(device.hasObject(By.desc("返回")))
+                node(By.clazz("android.widget.EditText")).text = "notfound-" + java.util.UUID.randomUUID()
+                node(By.text("清除搜索"))
+                assertFalse(device.hasObject(By.textContains("添加资料")))
                 node(By.desc("清除搜索")).click()
                 node(By.desc("搜索")).click()
                 assertTrue(device.wait(Until.gone(By.clazz("android.widget.EditText")),4000))
@@ -138,6 +142,98 @@ class LibraryUiTest {
                 assertTrue(item.id in library.favoriteIds())
             }
         } finally { library.remove(item.id) }
+    }
+
+    @Test fun progressAndCoverBothResumeAndLongPressKeepsTheMenu() {
+        val library = Library(ctx)
+        val token = java.util.UUID.randomUUID().toString()
+        val folder = java.io.File(ctx.cacheDir, "finished-outputs").apply { mkdirs() }
+        val source = java.io.File(folder, "$token.txt").apply { writeText("原文位置\n$token") }
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fixtures", source, source.name)
+        val book = runBlocking { library.collect(uri) }
+        try {
+            library.markOpened(book.id)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                val cover = By.desc("继续阅读：" + book.name)
+                node(cover).longClick()
+                node(By.text("资料操作"))
+                device.pressBack()
+                assertTrue(device.wait(Until.gone(By.text("资料操作")),4000))
+                node(By.text("第 1 段")).click()
+                node(By.text("原文位置"))
+                device.pressBack()
+                node(cover).click()
+                node(By.text("原文位置"))
+            }
+        } finally {
+            library.remove(book.id)
+            source.delete()
+        }
+    }
+
+    @Test fun switchingFromTopicBooksToNotesExitsMultiSelect() {
+        val library = Library(ctx)
+        val topic = library.addTopic("课题" + java.util.UUID.randomUUID().toString().take(4))
+        val link = library.addLink("https://example.org/" + java.util.UUID.randomUUID(), "课题资料", setOf(topic.id))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                node(By.text("分类")).click()
+                node(By.desc("添加分类或资料"))
+                node(By.desc("搜索")).click()
+                node(By.clazz("android.widget.EditText")).text = topic.name
+                node(By.desc("打开分类：" + topic.name)).click()
+                node(By.text(topic.name))
+                node(By.text(link.name)).longClick()
+                node(By.text("移出本分类"))
+                node(By.desc("分类笔记")).click()
+                node(By.text("导出笔记"))
+                assertFalse(device.hasObject(By.text("移出本分类")))
+                node(By.desc("分类资料")).click()
+                node(By.text(link.name))
+                assertFalse(device.hasObject(By.text("加入分类")))
+            }
+        } finally {
+            library.remove(link.id)
+            library.deleteTopic(topic.id)
+        }
+    }
+
+    @Test fun noteFiltersApplyTogetherAndPreviewUsesVisibleRange() {
+        val library = Library(ctx)
+        val token = java.util.UUID.randomUUID().toString()
+        val folder = java.io.File(ctx.cacheDir, "finished-outputs").apply { mkdirs() }
+        val source = java.io.File(folder, "$token.txt").apply { writeText("原句\n$token") }
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fixtures", source, source.name)
+        val book = runBlocking { library.collect(uri, title = "笔记范围") }
+        try {
+            library.saveNote(PersonalNote(book.id,1,0,quote = "原句",start = 0,end = 2,highlight = true))
+            library.saveNote(PersonalNote(book.id,1,0,body = "排除在外"))
+            ActivityScenario.launch(MainActivity::class.java).use { activity ->
+                node(By.text("笔记")).click()
+                node(By.text("笔记 · 2"))
+                node(By.text("筛选笔记")).click()
+                node(By.text("仅高亮")).click()
+                node(By.text("资料 · 笔记范围")).click()
+                node(By.text("应用")).click()
+                node(By.text("笔记 · 1"))
+                assertFalse(device.hasObject(By.text("排除在外")))
+                assertFalse(device.hasObject(By.desc("导出笔记")))
+                node(By.text("导出笔记")).click()
+                node(By.text("范围：资料 · 笔记范围 / 仅高亮"))
+                node(By.text("去重后 1 条 · Markdown 明文"))
+                activity.recreate()
+                node(By.text("范围：资料 · 笔记范围 / 仅高亮"))
+                node(By.desc("关闭导出")).click()
+                node(By.desc("清除仅高亮")).click()
+                node(By.text("笔记 · 2"))
+                node(By.text("导出笔记")).click()
+                node(By.text("范围：资料 · 笔记范围"))
+                node(By.text("去重后 2 条 · Markdown 明文"))
+            }
+        } finally {
+            library.remove(book.id)
+            source.delete()
+        }
     }
 
     @Test fun incomingLinkRequiresConfirmationAndIsNotRecent() {
@@ -150,6 +246,13 @@ class LibraryUiTest {
             ActivityScenario.launch<MainActivity>(intent).use {
                 node(By.textContains("仅链接"))
                 assertNull(library.list().find { b -> b.url==url })
+                node(By.text("添加网址"))
+                node(By.text("下载离线副本")).click()
+                val action = node(By.text("保存离线")).visibleCenter
+                assertTrue(node(By.desc("确认收集")).visibleBounds.contains(action.x, action.y))
+                assertFalse(device.hasObject(By.text("保存链接")))
+                assertNull(library.list().find { b -> b.url==url })
+                node(By.text("仅保存链接")).click()
                 device.waitForIdle()
                 val button = device.wait(Until.findObject(By.text("保存链接")),12000)
                 if (button == null) {

@@ -62,12 +62,17 @@ internal fun validTitle(raw: String): Boolean {
 
 @Composable internal fun LibraryTheme(style: LibraryStyle, content: @Composable () -> Unit) {
     val skin = style.skin
-    val scheme = run {
+    val scheme = remember(skin) {
         val base = if (skin == Skin.STARS) darkColorScheme() else lightColorScheme()
         base.copy(primary = skin.accent, onPrimary = if (skin == Skin.STARS) skin.paper else Color.White,
             secondaryContainer = skin.soft, onSecondaryContainer = skin.accent, primaryContainer = skin.soft,
             onPrimaryContainer = skin.accent, background = skin.paper, surface = skin.paper,
-            onSurface = if (skin == Skin.STARS) Color(0xffeef2f5) else if (skin == Skin.CITY) Color(0xff352526) else Color(0xff1c2925))
+            onSurface = if (skin == Skin.STARS) Color(0xffeef2f5) else if (skin == Skin.CITY) Color(0xff352526) else Color(0xff1c2925),
+            onSurfaceVariant = when (skin) {
+                Skin.PINE -> Color(0xff54655f)
+                Skin.STARS -> Color(0xffbac4ce)
+                Skin.CITY -> Color(0xff725b53)
+            })
     }
     MaterialTheme(colorScheme = scheme, content = content)
 }
@@ -122,9 +127,11 @@ internal fun validTitle(raw: String): Boolean {
     }
 }
 
+internal val PlankHeight = 11.dp
+
 @Composable internal fun Plank(style: LibraryStyle) {
     val skin = style.skin
-    Box(Modifier.fillMaxWidth().height(11.dp).shadow(3.dp)
+    Box(Modifier.fillMaxWidth().height(PlankHeight).shadow(3.dp)
         .background(Brush.verticalGradient(0f to skin.edge, .3f to skin.edge, .33f to skin.wood, 1f to skin.wood.copy(alpha=.8f))))
 }
 
@@ -140,7 +147,7 @@ internal fun validTitle(raw: String): Boolean {
                 val line = Path()
                 for (j in 0..40) {
                     val t = j / 40f
-                    val y = if (index % 2 == 0) .76f + .17f * sin(t*5f+i*.09f) else .62f + .28f * abs(t - i/20f)
+                    val y = if (index % 2 == 0) .86f + .11f * sin(t*5f+i*.09f) else .75f + .21f * abs(t - i/20f)
                     if (j == 0) line.moveTo(0f,h*y) else line.lineTo(w*t,h*y)
                 }
                 drawPath(line,Color(0x9affdf9c),style = androidx.compose.ui.graphics.drawscope.Stroke(1.1f))
@@ -150,9 +157,11 @@ internal fun validTitle(raw: String): Boolean {
                 lineTo(.92f*w,.21f*h); lineTo(.92f*w,0f); close()
             },Color(0xffffca66))
         }
-        Column(Modifier.padding(start=9.dp,end=if (ribbon) 19.dp else 5.dp,top=10.dp)) {
-            Text(name, color=Color.White, fontWeight=FontWeight.Bold, fontSize=15.sp, lineHeight=18.sp, maxLines=2,overflow=TextOverflow.Ellipsis)
-            Text(detail, color=Color(0xffffe19a), fontSize=11.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Column(Modifier.fillMaxHeight(.75f).fillMaxWidth(if (ribbon) .80f else 1f)
+            .padding(start = 8.dp, end = 3.dp, top = 8.dp)) {
+            Text(name, Modifier.weight(1f, fill = false), color=Color.White, fontWeight=FontWeight.Bold,
+                fontSize=15.sp, lineHeight=18.sp, maxLines=2, overflow=TextOverflow.Ellipsis)
+            Text(detail, color=Color(0xffffe19a), fontSize=11.sp,lineHeight=14.sp,maxLines=1,overflow=TextOverflow.Ellipsis)
         }
     }
 }

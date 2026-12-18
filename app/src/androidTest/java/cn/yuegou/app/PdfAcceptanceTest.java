@@ -90,13 +90,13 @@ public class PdfAcceptanceTest {
     private void readerPage(String label) {
         assertTrue("Picker did not leave shelf", device.wait(Until.gone(By.desc("添加资料")), TIMEOUT));
         device.waitForIdle();
-        for (int i = 0; i < 4 && !device.hasObject(By.text("适合宽度")); i++) {
+        for (int i = 0; i < 4 && !device.hasObject(By.desc("阅读设置")); i++) {
             UiObject2 education = device.findObject(By.pkg("com.android.systemui").text(Pattern.compile("Got it|知道了", Pattern.CASE_INSENSITIVE)));
             if (education != null) education.click();
             device.click(device.getDisplayWidth() * 4 / 5, device.getDisplayHeight() / 2);
-            device.wait(Until.hasObject(By.text("适合宽度")), 1400);
+            device.wait(Until.hasObject(By.desc("阅读设置")), 1400);
         }
-        assertTrue("Reader toolbar was not shown; foreground=" + device.getCurrentPackageName(), device.hasObject(By.text("适合宽度")));
+        assertTrue("Reader toolbar was not shown; foreground=" + device.getCurrentPackageName(), device.hasObject(By.desc("阅读设置")));
         if (!device.wait(Until.hasObject(By.text(label)), TIMEOUT)) {
             UiObject2 count = device.findObject(By.text(Pattern.compile("[0-9]+ / [0-9]+")));
             fail("Expected reader page " + label + "; observed " + (count == null ? "no counter" : count.getText()));
@@ -124,6 +124,7 @@ public class PdfAcceptanceTest {
         get(By.clazz("android.widget.EditText")).setText("12");
         text("跳转").click();
         readerPage("12 / 15");
+        get(By.desc("阅读设置")).click();
         text("适合宽度").click();
         readerPage("12 / 15");
         backToShelf();
@@ -135,7 +136,7 @@ public class PdfAcceptanceTest {
         get(By.desc("继续阅读：" + FILE)).click();
         assertTrue("Continue card did not enter the reader", device.wait(Until.gone(By.desc("添加资料")), TIMEOUT));
         readerPage("12 / 15");
-        text("适合宽度");
+        get(By.desc("阅读设置"));
         backToShelf();
         removePrompt();
         confirmRemoval();
@@ -208,13 +209,13 @@ public class PdfAcceptanceTest {
         selectFixture(FILE);
         text("存到书架").click(); text("已存入书架"); text("打开").click();
         readerPage("1 / 15");
-        text("搜索").click();
+        get(By.desc("搜索")).click();
         get(By.clazz("android.widget.EditText")).setText("12");
         text("搜索全文").click();
         text("找到 1 处");
         get(By.textStartsWith("第 12 页 · ")).click();
         readerPage("12 / 15");
-        text("更多").click();
+        get(By.desc("更多")).click();
         text("分享、导出与转换").click();
         text("PDF 文件工具");
         text("导出原件").click();
@@ -224,6 +225,8 @@ public class PdfAcceptanceTest {
         assertFalse(device.hasObject(By.text("已导出 PDF 原件")));
         text("关闭").click();
         readerPage("12 / 15");
+        get(By.desc("返回阅读位置")).click();
+        readerPage("1 / 15");
         backToShelf();
         removePrompt();
         confirmRemoval();

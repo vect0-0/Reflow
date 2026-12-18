@@ -61,6 +61,18 @@ internal class PdfLayout(ratios: DoubleArray, private val gap: Double) {
     }
 }
 
+/** Only a budgeted viewport is stored. Absolute tile rows can exceed Int even for a tiny window. */
+internal data class PdfTileRange(val level: Int, val cols: IntRange, val rows: LongRange) {
+    private val stride = cols.last - cols.first + 1
+    val size get() = ((rows.last - rows.first + 1) * stride).toInt()
+
+    fun slot(col: Int, row: Long): Int =
+        if (col in cols && row in rows) (row - rows.first).toInt() * stride + (col - cols.first) else -1
+
+    fun covers(other: PdfTileRange) = level == other.level &&
+        other.cols.first in cols && other.cols.last in cols && other.rows.first in rows && other.rows.last in rows
+}
+
 /** 仅屏幕合成使用，不进入渲染缓存、批注或交付文件。 */
 data class PdfDisplayStyle(
     val desk: Int = 0xffcccccc.toInt(), val loadingText: Int = 0xff444444.toInt(),
@@ -203,17 +215,17 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val bytes: Int get() = width * height * 4
     }
     private data class Cell(val col: Int, val row: Long)
-    private data class TileRange(val level: Int, val cols: IntRange, val rows: LongRange) {
-        operator fun contains(cell: Cell) = cell.col in cols && cell.row in rows
-    }
     private data class VisiblePage(val index: Int, val top: Double, val height: Double)
-    private data class DetailTarget(val range: TileRange, val rasterHeight: Long)
-    private class DetailGroup(val range: TileRange) {
+    private data class DetailTarget(val range: PdfTileRange, val rasterHeight: Long)
+    private class DetailGroup(val range: PdfTileRange) {
         val level get() = range.level
-        val cells = mutableMapOf<Cell, Bitmap>()
+        private val cells = arrayOfNulls<Bitmap>(range.size)
         var bytes = 0
-        fun add(cell: Cell, bmp: Bitmap) {
-            cells.put(cell, bmp)?.let { bytes -= it.allocationByteCount }
+        operator fun get(col: Int, row: Long) = cells.getOrNull(range.slot(col, row))
+        fun add(col: Int, row: Long, bmp: Bitmap) {
+            val slot = range.slot(col, row)
+            cells[slot]?.let { bytes -= it.allocationByteCount }
+            cells[slot] = bmp
             bytes += bmp.allocationByteCount
         }
     }
@@ -929,7 +941,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 }
                 if (rendererReady) finishOpening(p.index) else loading.show("")
             }
-            fun drawGroup(group: DetailGroup) {
+            fun drawGroup(group: DetailGroup, previous: DetailGroup? = null) {
                 val scale = w / group.level
                 val save = canvas.save()
                 canvas.clipRect(0f, max(0.0, p.top).toFloat(), width.toFloat(), min(height.toDouble(), bottom).toFloat())
@@ -937,7 +949,9 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 val cols = max(shown.cols.first, group.range.cols.first)..min(shown.cols.last, group.range.cols.last)
                 val rows = max(shown.rows.first, group.range.rows.first)..min(shown.rows.last, group.range.rows.last)
                 for (row in rows) for (col in cols) {
-                    val bmp = group.cells[Cell(col, row)] ?: continue
+                    val bmp = group[col, row] ?: continue
+                    // A projected tile was already drawn from the published group.
+                    if (previous?.level == group.level && previous[col, row] === bmp) continue
                     val left = col * TILE * scale - x
                     val top = p.top + row * TILE * scale
                     dest.set(left.toFloat(), top.toFloat(), (left + bmp.width * scale).toFloat(), (top + bmp.height * scale).toFloat())
@@ -945,8 +959,9 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 }
                 canvas.restoreToCount(save)
             }
-            detail.get(p.index)?.let(::drawGroup)
-            staging?.takeIf { it.first == p.index }?.second?.let(::drawGroup)
+            val published = detail.get(p.index)
+            if (published != null) drawGroup(published)
+            staging?.takeIf { it.first == p.index }?.second?.let { drawGroup(it, published) }
             marks[p.index + 1]?.let { overlays ->
                 val save = canvas.save()
                 canvas.clipRect((-x).toFloat(), p.top.toFloat(), (w - x).toFloat(), bottom.toFloat())
@@ -1015,10 +1030,7 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
             val pending = staging?.takeIf { it.first == p.index }?.second
             if (pending != null && pending.level != range.level) return null
             for (row in range.rows) for (col in range.cols) {
-                val cell = Cell(col, row)
-                val published = group != null && cell in group.range && cell in group.cells
-                val staged = pending != null && cell in pending.range && cell in pending.cells
-                if (!published && !staged) missing++
+                if (group?.get(col, row) == null && pending?.get(col, row) == null) missing++
             }
         }
         return missing
@@ -1030,14 +1042,14 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         loading.show("")
     }
 
-    private fun tileRange(page: VisiblePage, level: Int, w: Double): TileRange {
+    private fun tileRange(page: VisiblePage, level: Int, w: Double): PdfTileRange {
         val scale = level / w
         val c0 = floor(max(0.0, x) * scale / TILE).toInt()
         val c1 = ceil(min(level.toDouble(), (x + width) * scale) / TILE).toInt()
         val r0 = floor(max(0.0, -page.top) * scale / TILE).toLong()
         val rasterHeight = pdfLayout?.height(page.index, level.toDouble()) ?: 0.0
         val r1 = ceil(min(rasterHeight, (height - page.top) * scale) / TILE).toLong()
-        return TileRange(level, c0 until c1, r0 until r1)
+        return PdfTileRange(level, c0 until c1, r0 until r1)
     }
 
     private fun detailTargets(v: Viewport): Map<Int, DetailTarget> {
@@ -1088,20 +1100,19 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
                 val range = target.range
                 val published = detail.get(page)?.takeIf { it.level == range.level }
                 val pending = staging?.takeIf { it.first == page && it.second.level == range.level }?.second
-                if (published != null && covers(published, range)) continue
+                // Only complete rectangular groups are published. Staging may still have holes.
+                if (published != null && published.range.covers(range)) continue
                 // 同一范围直接继续填充；视口改变时才投影旧组，且只保留仍可见的格子。
                 val group = pending?.takeIf { it.range == range } ?: DetailGroup(range).also { fresh ->
                     for (row in range.rows) for (col in range.cols) {
-                        val cell = Cell(col, row)
-                        val bmp = pending?.cells?.get(cell) ?: published?.cells?.get(cell)
-                        if (bmp != null) fresh.add(cell, bmp)
+                        val bmp = pending?.get(col, row) ?: published?.get(col, row)
+                        if (bmp != null) fresh.add(col, row, bmp)
                     }
                 }
                 var next: Cell? = null
                 val order = if (direction < 0) range.rows.reversed() else range.rows
                 scan@ for (row in order) for (col in range.cols) {
-                    val cell = Cell(col, row)
-                    if (cell !in group.cells) { next = cell; break@scan }
+                    if (group[col, row] == null) { next = Cell(col, row); break@scan }
                 }
                 val cell = next
                 if (cell == null) {
@@ -1129,11 +1140,6 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         val measure = pendingMeasurement ?: return
         pendingMeasurement = null
         measure()
-    }
-
-    private fun covers(group: DetailGroup, range: TileRange): Boolean {
-        for (row in range.rows) for (col in range.cols) if (Cell(col, row) !in group.cells) return false
-        return true
     }
 
     private fun render(task: RenderTask) {
@@ -1220,10 +1226,11 @@ class PdfView @JvmOverloads constructor(context: Context, budget: PdfRenderBudge
         } else {
             val target = detailTargets(v)[task.page]
             val pending = staging?.takeIf { it.first == task.page && it.second.level == task.level }?.second
-            if (target == null || target.range.level != task.level || cell !in target.range || pending == null) {
+            if (target == null || target.range.level != task.level || target.range.slot(cell.col, cell.row) < 0 ||
+                pending == null || pending.range.slot(cell.col, cell.row) < 0) {
                 bmp?.recycle()
             } else if (bmp != null) {
-                pending.add(cell, bmp)
+                pending.add(cell.col, cell.row, bmp)
                 postInvalidateOnAnimation()
             } else {
                 // 高清失败时不抹掉可读底图；同一档不立即无限重试。

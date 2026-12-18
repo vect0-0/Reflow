@@ -3,12 +3,41 @@ package cn.yuegou.app
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import cn.yuegou.storage.Book
+import cn.yuegou.storage.PersonalNote
 import java.text.Collator
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
 internal enum class ShelfSort(val label: String) { RECENT("最近阅读"), NAME_ASC("名称 ↑"), NAME_DESC("名称 ↓"), MODIFIED("修改时间"), ADDED("最近加入") }
 internal enum class ShelfSection(val label: String) { RECENT("全部"), ALL("未分类"), STARS("收藏") }
+internal enum class NoteKind(val label: String) { ALL("全部类型"), NOTE("个人笔记"), HIGHLIGHT("仅高亮") }
+
+internal data class NoteFilter(
+    val topicId: String? = null,
+    val bookId: String? = null,
+    val kind: NoteKind = NoteKind.ALL
+) {
+    fun accepts(book: Book, note: PersonalNote) =
+        (topicId == null || topicId in book.topicIds) && (bookId == null || bookId == book.id) &&
+            (kind == NoteKind.ALL || note.highlight == (kind == NoteKind.HIGHLIGHT))
+
+    fun source(topicName: String?, bookName: String?): String? = when {
+        topicId != null -> "分类 · " + (topicName ?: "已移除")
+        bookId != null -> "资料 · " + (bookName ?: "已移除")
+        else -> null
+    }
+
+    fun range(topicName: String?, bookName: String?, term: String) = listOfNotNull(
+        source(topicName, bookName), kind.label.takeIf { kind != NoteKind.ALL },
+        term.takeIf(String::isNotEmpty)?.let { "搜索：" + it }
+    ).joinToString(" / ").ifEmpty { "所有笔记" }
+}
+
+// The IME size is not available before its first appearance. Reserve a keyboard,
+// a single-line field, filter row and at least the start of the first result.
+internal fun canFocusShelfSearch(heightDp: Int, frontDp: Int, fontScale: Float): Boolean =
+    heightDp - frontDp >= maxOf(280f, heightDp * .4f) + 180f * fontScale.coerceAtLeast(1f)
+
 internal class ShelfModel(private val state: SavedStateHandle) : ViewModel() {
     val section = state.getStateFlow("section", ShelfSection.RECENT)
     private val searches = List(3) { kotlinx.coroutines.flow.MutableStateFlow("") }
@@ -16,9 +45,7 @@ internal class ShelfModel(private val state: SavedStateHandle) : ViewModel() {
     var topicId by androidx.compose.runtime.mutableStateOf<String?>(null)
     var topicNotes by androidx.compose.runtime.mutableStateOf(false)
     var searchOpen by androidx.compose.runtime.mutableStateOf(emptySet<Int>())
-    var noteTopic by androidx.compose.runtime.mutableStateOf<String?>(null)
-    var noteBook by androidx.compose.runtime.mutableStateOf<String?>(null)
-    var noteKind by androidx.compose.runtime.mutableIntStateOf(0)
+    var noteFilter by androidx.compose.runtime.mutableStateOf(NoteFilter())
     val query get() = searches[tab]
     fun search(value: String) { searches[tab].value = value }
     fun visit(section: ShelfSection) { state["section"] = section }

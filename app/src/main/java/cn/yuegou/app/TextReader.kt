@@ -2,7 +2,10 @@ package cn.yuegou.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -16,8 +19,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -50,7 +56,6 @@ import cn.yuegou.engine.TextDocument
 import cn.yuegou.engine.TextLocation
 import cn.yuegou.storage.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -133,14 +138,16 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
     var pending by mutableStateOf<TextLocation?>(target ?: TextLocation(book.page, book.offset))
     var selection by mutableStateOf<TextLocation?>(null)
     var extending by mutableStateOf(false)
-    var undo by mutableStateOf<PersonalNote?>(null)
+    val tools = ReaderUi()
+    var link by mutableStateOf<String?>(null)
     var rawFormula by mutableIntStateOf(-1)
     var stable: TextLocation? = null
     var showNotes by mutableStateOf(false)
     var edit by mutableStateOf<PersonalNote?>(null)
-    var query by mutableStateOf<String?>(null)
-    var searchStart: TextLocation? = null
-    var searchTarget: TextLocation? = null
+    var search by mutableStateOf<TextSearch?>(null)
+        private set
+    var located by mutableStateOf(false)
+    private var scan: Job? = null
     var marks by mutableStateOf(TextHighlights())
     var error by mutableStateOf<String?>(null)
     var draft by mutableStateOf<TypographyDraft?>(null)
@@ -164,8 +171,9 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
     }
     private var opened = false
     private val writer = Mutex()
-    val temporary get() = external || origin != null
-
+    val temporary get() = external || origin != null || search != null
+    val canResume get() = temporary && located && pending == null && indexReady &&
+        !list.isScrollInProgress && visible.containsKey(list.firstVisibleItemIndex + 1)
 
     fun position(): TextLocation {
         val page = list.firstVisibleItemIndex + 1
@@ -178,25 +186,71 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
 
     fun jump(where: TextLocation) {
         if (!temporary) origin = position()
+        locate(where)
+    }
+
+    private fun locate(where: TextLocation) {
+        tools.motion()
+        located = false
         target = where
         pending = where
         selection = null
         extending = false
     }
 
-    fun search() {
-        if (query == null) {
-            searchStart = position()
-            searchTarget = target
-            query = ""
+    fun beginSearch() {
+        if (search != null || pending != null) return
+        tools.motion()
+        search = TextSearch(position(), target)
+    }
+
+    fun changeQuery(word: String) {
+        val previous = search ?: return
+        if (word == previous.query && !previous.failed) return
+        scan?.cancel()
+        if (previous.selected != null || word.isEmpty()) restore(previous)
+        val next = TextSearch(previous.start, previous.outer, word)
+        search = next
+        if (word.isNotEmpty()) scan = viewModelScope.launch {
+            try {
+                next.scan(this@ReadingText)
+                if (search === next && next.hits.isEmpty() && position() != next.start) restore(next)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (search === next) next.failed = true
+            }
         }
     }
 
+    fun pickHit(index: Int) {
+        val current = search ?: return
+        val where = current.hits.getOrNull(index) ?: return
+        current.selected = index
+        current.editing = false
+        locate(where)
+    }
+
+    private fun restore(previous: TextSearch) {
+        target = previous.outer
+        pending = previous.start
+        located = false
+    }
+
     fun endSearch() {
-        query = null
-        pending = searchStart
-        target = searchTarget
-        if (searchTarget == null && !external) origin = null
+        scan?.cancel()
+        search?.let(::restore)
+        search = null
+    }
+
+    fun resume() {
+        if (!canResume || search?.editing == true) return
+        scan?.cancel()
+        external = false
+        origin = null
+        target = null
+        search = null
+        tools.motion()
     }
 
     suspend fun note(): PersonalNote {
@@ -215,7 +269,7 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
     }
 
     suspend fun commit() {
-        if (!indexReady || temporary || document == null || pending != null || query != null || list.layoutInfo.visibleItemsInfo.isEmpty()) return
+        if (!indexReady || temporary || document == null || pending != null || list.layoutInfo.visibleItemsInfo.isEmpty()) return
         if (!visible.containsKey(list.firstVisibleItemIndex+1)) return
         val at = position()
         stable = at
@@ -241,6 +295,7 @@ internal class ReadingText(val book: Book, val library: Library, reference: Pers
 
 private fun PersonalNote.location() = page?.let { TextLocation(it, start ?: 0, end ?: 0, endPage ?: it) }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
                         registerLeaveGuard: (LeaveGuard?) -> Unit = {}, back: () -> Unit) {
@@ -251,6 +306,10 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     val spacing = s.draft?.spacing ?: prefs?.get(spacingKey) ?: 160
     val mono = s.draft?.mono ?: prefs?.get(monoKey) ?: false
     val scope = rememberCoroutineScope()
+    val snack = remember { SnackbarHostState() }
+    val chrome by s.tools.flow.collectAsState()
+    var menu by remember { mutableStateOf(false) }
+    var bookMarkBusy by remember { mutableStateOf(false) }
     var style by remember { mutableStateOf(false) }
     var contents by remember { mutableStateOf(false) }
     var convert by remember { mutableStateOf(false) }
@@ -264,7 +323,7 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     val config = LocalConfiguration.current
     val width = config.screenWidthDp
     LaunchedEffect(width,size,spacing,mono) {
-        if (!s.temporary && s.query == null && s.pending == null) s.pending = s.stable
+        if (!s.temporary && s.pending == null) s.pending = s.stable
     }
     fun act(block: suspend () -> Unit) { scope.launch { s.attempt(block) } }
     fun preview(value: TypographyDraft) {
@@ -291,12 +350,19 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     fun close() {
         when {
             s.selection != null -> { s.selection = null; s.extending = false }
-            s.query != null -> s.endSearch()
+            s.search != null -> s.endSearch()
             s.origin != null -> { s.pending = s.origin; s.origin = null; s.target = null }
             else -> leave(back)
         }
     }
     BackHandler { close() }
+    val hold = style || menu || contents || convert || s.selection != null || s.edit != null ||
+        s.showNotes || s.link != null || s.error != null || bookMarkBusy || WindowInsets.isImeVisible
+    LaunchedEffect(chrome.bars, hold, s.tools.activity.collectAsState().value) {
+        if (!chrome.bars || hold) return@LaunchedEffect
+        delay(3000)
+        s.tools.motion()
+    }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -320,6 +386,7 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
         s.list.interactionSource.interactions.filterIsInstance<DragInteraction.Start>().collect {
             // A drag takes ownership even if the target item's IO is still pending.
             s.pending = null
+            s.tools.motion()
         }
     }
     LaunchedEffect(doc, s.pending, size, spacing, mono, prefs != null, retry) {
@@ -331,20 +398,24 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
         }
         if (where.start > 0 || s.list.firstVisibleItemIndex != where.page - 1 || s.list.firstVisibleItemScrollOffset != 0)
             s.list.scrollToItem(where.page - 1)
+        // A precomposed row is not a successful navigation until the target enters the viewport.
         val row = snapshotFlow {
-            val visible = s.visible[where.page]
-            val outside = s.list.layoutInfo.visibleItemsInfo.none { it.index == where.page - 1 }
-            visible to (s.list.isScrollInProgress || outside)
-        }.first { (line,moved) -> line != null || moved }.first
+            s.visible[where.page]?.takeIf {
+                s.list.layoutInfo.visibleItemsInfo.any { it.index == where.page - 1 }
+            }
+        }.filterNotNull().first()
         withFrameNanos { }
         if (s.pending !== where) return@LaunchedEffect
         val layout = s.layouts[where.page]
-        if (row != null && layout != null && where.start > 0 && !s.list.isScrollInProgress) {
+        if (layout != null && where.start > 0 && !s.list.isScrollInProgress) {
             val index = row.display(where.start)
             val y = layout.getLineTop(layout.getLineForOffset(index))
             s.list.scrollToItem(where.page - 1, y.toInt())
         }
-        if (s.pending === where) s.pending = null
+        if (s.pending === where) {
+            s.located = where.page in s.visible && s.list.layoutInfo.visibleItemsInfo.any { it.index == where.page - 1 }
+            s.pending = null
+        }
     }
     LaunchedEffect(doc) {
         if (doc == null) return@LaunchedEffect
@@ -363,41 +434,39 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
             }
         }
     }
-    LaunchedEffect(doc, s.pending, s.temporary, s.query != null, s.indexReady) {
-        if (!s.indexReady || doc == null || s.pending != null || s.temporary || s.query != null) return@LaunchedEffect
+    LaunchedEffect(doc, s.pending, s.temporary, s.indexReady) {
+        if (!s.indexReady || doc == null || s.pending != null || s.temporary) return@LaunchedEffect
         withFrameNanos { }
         snapshotFlow { !s.list.isScrollInProgress && s.visible.containsKey(s.list.firstVisibleItemIndex+1) }
             .filter { it }.collect { s.attempt { s.commit() } }
     }
-    Column(Modifier.fillMaxSize().imePadding()) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            TextButton(onClick = { close() }) { Text(if (s.temporary) "返回" else "返回书架") }
-            Text(book.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (doc != null && !s.temporary && s.indexReady) {
-                val page = s.list.firstVisibleItemIndex + 1
-                val marked = page in bookmarks
-                Action(R.drawable.lc_bookmark, if (marked) "取消第 ${page} 段书签" else "添加第 ${page} 段书签") {
-                    act {
-                        readingMarks.setBookmark(book.id, page, !marked)
-                        bookmarks = readingMarks.bookmarks(book.id)
-                    }
+    fun clearSelection() {
+        s.selection = null
+        s.extending = false
+    }
+    fun bookmark(page: Int, marked: Boolean) {
+        if (bookMarkBusy) return
+        bookMarkBusy = true
+        act {
+            try {
+                readingMarks.setBookmark(book.id, page, !marked)
+                bookmarks = if (marked) bookmarks - page else (bookmarks + page).sorted()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (snack.showSnackbar("书签保存失败", "重试", duration = SnackbarDuration.Short) ==
+                    SnackbarResult.ActionPerformed) {
+                    readingMarks.setBookmark(book.id, page, !marked)
+                    bookmarks = readingMarks.bookmarks(book.id)
                 }
-            }
-            TextButton(onClick = { style = true }) { Text("排版") }
+            } finally { bookMarkBusy = false }
         }
-        if (doc != null) {
-            if (s.temporary) Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("临时查阅 · 续读仍在第 ${s.origin?.page ?: book.page} 段", Modifier.weight(1f).padding(start = 12.dp),
-                    style = MaterialTheme.typography.labelMedium)
-                TextButton(onClick = {
-                    s.external = false; s.origin = null; s.target = null; s.query = null
-                }) { Text("从这里继续读") }
-            }
-            if (!s.indexReady) Text(if (s.indexFailed) "索引失败 · 只读" else "索引重建中 · 暂不保存进度和标记",
-                style = MaterialTheme.typography.labelSmall)
-            if (s.query != null) SearchText(s)
+    }
+    Box(Modifier.fillMaxSize()) {
+        if (doc == null) {
+            if (s.error == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        } else {
             LazyColumn(state = s.list, contentPadding = PaddingValues(horizontal = 16.dp),
-                modifier = Modifier.weight(1f).fillMaxWidth()) {
+                modifier = Modifier.fillMaxSize().readingGestures(s)) {
                 items(doc.size) { index ->
                     val page = index + 1
                     var model by remember(page) { mutableStateOf(s.pages.cached(page)) }
@@ -410,41 +479,72 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
                     } else Paragraph(s,page,loaded,size,spacing,mono)
                 }
             }
-            HorizontalDivider()
-            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                if (s.selection != null) {
-                    TextButton(onClick = { act { clipboard.setText(AnnotatedString(s.note().quote)); s.selection = null; s.extending = false } }) { Text("复制") }
-                    TextButton(enabled = s.indexReady, onClick = {
+            val selected = s.selection
+            val search = s.search
+            when {
+                selected != null -> SelectionTools(s,selected,
+                    copy = { act { clipboard.setText(AnnotatedString(s.note().quote)); clearSelection() } },
+                    highlight = {
                         act {
                             val mark = s.note().copy(highlight = true)
-                            s.undo = withContext(Dispatchers.IO) { library.saveNote(mark) }
-                            s.selection = null
-                            s.extending = false
+                            val saved = withContext(Dispatchers.IO) { library.saveNote(mark) }
+                            clearSelection()
                             s.refresh()
+                            if (snack.showSnackbar("高亮已存本机", "撤销", duration = SnackbarDuration.Short) ==
+                                SnackbarResult.ActionPerformed) {
+                                withContext(Dispatchers.IO) { library.deleteNote(saved) }
+                                s.refresh()
+                            }
                         }
-                    }) { Text("高亮") }
-                } else {
-                    Text("第 ${s.list.firstVisibleItemIndex + 1} 段", Modifier.padding(start = 12.dp))
-                    s.undo?.let { item ->
-                        TextButton(onClick = { act {
-                            withContext(Dispatchers.IO) { library.deleteNote(item) }
-                            s.undo = null
-                            s.refresh()
-                        } }) { Text("撤销高亮") }
+                    },
+                    note = { act { s.edit = s.note() } })
+                search != null -> SearchText(s,search)
+                chrome.bars -> {
+                    val page = s.list.firstVisibleItemIndex + 1
+                    val marked = page in bookmarks
+                    ReaderBars(
+                        title = book.name, position = "第 ${page} 段", bookmarked = marked,
+                        onBack = ::close, onSearch = s::beginSearch, onMore = { menu = true },
+                        onNavigate = { contents = true }, onBookmark = { bookmark(page,marked) },
+                        onNotes = { s.showNotes = true }, onSettings = { style = true },
+                        canBookmark = s.indexReady && !bookMarkBusy && !s.temporary, canNote = s.indexReady,
+                        canSearch = s.pending == null,
+                        backLabel = if (s.temporary) "返回" else "返回书架",
+                        bookmarkLabel = if (marked) "取消第 ${page} 段书签" else "添加第 ${page} 段书签",
+                        settingsLabel = "阅读排版", onNewNote = { act { s.edit = s.note() } }
+                    )
+                    Box(Modifier.align(Alignment.TopEnd).padding(top = 48.dp)) {
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("格式转换") }, enabled = s.indexReady, onClick = {
+                                menu = false
+                                convert = true
+                            })
+                        }
                     }
-                    TextButton(onClick = { s.search() }) { Text("搜索") }
                 }
-                TextButton(enabled = s.indexReady, onClick = { act { s.edit = s.note() } }) { Text("记笔记") }
-                if (s.selection != null) TextButton(onClick = { s.extending = !s.extending }) {
-                    Text(if (s.extending) "结束扩选" else "跨段扩选")
+                s.temporary -> Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 4.dp) {
+                    Column {
+                        Text("临时查阅 · 续读仍在第 ${s.origin?.page ?: book.page} 段",
+                            Modifier.padding(start = 12.dp, top = 8.dp), style = MaterialTheme.typography.labelMedium)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = ::close) { Text("返回") }
+                            Text("第 ${s.list.firstVisibleItemIndex+1} 段", Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            TextButton(enabled = s.canResume, onClick = s::resume) { Text("从这里继续读") }
+                        }
+                    }
                 }
-                TextButton(enabled = s.indexReady, onClick = { s.showNotes = true }) { Text("本书笔记") }
-                if (book.format != BookFormat.TXT) TextButton(enabled = s.indexReady, onClick = { contents = true }) { Text("目录") }
-                TextButton(enabled = s.indexReady, onClick = { convert = true }) { Text("格式转换") }
+                !s.indexReady -> Surface(Modifier.align(Alignment.BottomCenter)) {
+                    Text(if (s.indexFailed) "索引失败 · 只读" else "索引重建中 · 暂不保存进度和标记",
+                        style = MaterialTheme.typography.labelSmall)
+                }
+                else -> PositionHint(s)
             }
-        } else if (s.error == null) CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+            SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
+        }
     }
-    if (contents && doc != null) TextContents(s, doc) { contents = false }
+    s.link?.let { TextLink(s,it) }
+    if (contents && doc != null) TextContents(s, doc, bookmarks) { contents = false }
     if (convert && doc != null) ConvertDialog(book, s.pages.file, close = { convert = false })
     if (s.showNotes) BookNotes(book, library, onReference = { note ->
         s.showNotes = false
@@ -471,13 +571,6 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
                     saveStyle()
                 })
             }
-            if (bookmarks.isNotEmpty()) {
-                Text("书签", style = MaterialTheme.typography.titleMedium)
-                for (page in bookmarks) TextButton(onClick = {
-                    finishStyle()
-                    s.pending = TextLocation(page)
-                }) { Text("第 ${page} 段") }
-            }
         }
     }, confirmButton = { TextButton(onClick = ::finishStyle) { Text("完成") } })
     s.error?.let { message ->
@@ -490,77 +583,84 @@ internal fun TextReader(book: Book, library: Library, reference: PersonalNote?,
     }
 }
 
-@Composable
-private fun SearchText(s: ReadingText) {
-    val query = s.query.orEmpty()
-    val hits = remember(query) { mutableStateListOf<TextLocation>() }
-    var index by remember(query) { mutableIntStateOf(0) }
-    var complete by remember(query) { mutableStateOf(false) }
-    var limited by remember(query) { mutableStateOf(false) }
-    var scanned by remember(query) { mutableIntStateOf(0) }
-    val next = remember(query) { Channel<Unit>(1) }
-    LaunchedEffect(query) {
-        if (query.isEmpty()) return@LaunchedEffect
-        delay(80)
-        s.attempt {
-            withContext(Dispatchers.IO) {
-                val job = currentCoroutineContext()
-                s.source.cursor().use { cursor ->
-                    val scan = TextDocument(cursor.size) { page ->
-                        job.ensureActive()
-                        if (page % 4096 == 0 || page == 2) scanned = page - 1
-                        cursor[page].project(s.book.format)
-                    }
-                    val results = ArrayList<TextLocation>(100)
-                    var count = 0
-                    suspend fun publish(done: Boolean = false, more: Boolean = false) {
-                        withContext(Dispatchers.Main) {
-                            if (s.query != query) throw CancellationException()
-                            if (hits.isEmpty() && results.isNotEmpty()) s.jump(results.first())
-                            hits.addAll(results)
-                            results.clear()
-                            limited = more
-                            complete = done
-                        }
-                    }
-                    // A suspended iterator retains the partial KMP match and original source offsets.
-                    for (hit in scan.matches(query) { job.ensureActive() }) {
-                        if (count > 0 && count % 1000 == 0) {
-                            publish(more = true)
-                            next.receive()
-                        }
-                        results.add(hit)
-                        count++
-                        if (count == 1 || count % 100 == 0) publish()
-                    }
-                    runInterruptible { cursor.awaitComplete() }
-                    publish(done = true)
+
+// Observe after the children: a link, scroll or selection owns the gesture first.
+private fun Modifier.readingGestures(s: ReadingText) = pointerInput(s) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        var tap = true
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Final)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (event.changes.size > 1 || (change.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                s.tools.motion()
+                break
+            }
+            if (change.isConsumed) tap = false
+            if (!change.pressed) {
+                if (tap && change.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
+                    if (s.selection != null) {
+                        s.selection = null
+                        s.extending = false
+                    } else if (s.search == null) s.tools.tap()
                 }
+                break
             }
         }
     }
-    OutlinedTextField(value = query, onValueChange = { s.query = it }, label = { Text("书内搜索") },
-        maxLines = 2, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp))
-    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-        Text(when {
-            query.isEmpty() -> ""
-            hits.isEmpty() -> if (complete) "无匹配" else "搜索中"
-            else -> "${index + 1}/${hits.size}" + if (complete) "" else " · 部分结果"
-        }, Modifier.padding(start = 12.dp))
-        if (!complete && query.isNotEmpty() && scanned > 0) Text("已扫描至第 ${scanned} 段")
-        for (step in listOf(-1, 1)) TextButton(enabled = hits.isNotEmpty(), onClick = {
-            index = (index + step + hits.size) % hits.size
-            s.jump(hits[index])
-        }) { Text(if (step < 0) "上一处" else "下一处") }
-        if (limited) TextButton(onClick = { next.trySend(Unit); limited = false }) { Text("更多结果") }
-        TextButton(onClick = s::endSearch) { Text("关闭") }
+}
+
+@Composable
+private fun BoxScope.PositionHint(s: ReadingText) {
+    var show by remember { mutableStateOf(false) }
+    LaunchedEffect(s) {
+        snapshotFlow { s.list.firstVisibleItemIndex }.drop(1).collectLatest {
+            show = true
+            delay(900)
+            show = false
+        }
     }
-    hits.getOrNull(index)?.let { hit ->
-        val line = s.visible[hit.page] ?: s.pages.cached(hit.page)?.line ?: return@let
-        val from = (line.display(hit.start) - 16).coerceAtLeast(0)
-        val to = (from + 60).coerceAtMost(line.text.length)
-        Text("第 ${hit.page} 段 · " + line.text.substring(from, to), Modifier.padding(horizontal = 12.dp),
-            maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+    if (show) Surface(Modifier.align(Alignment.BottomEnd).padding(12.dp),
+        color = MaterialTheme.colorScheme.inverseSurface, shape = MaterialTheme.shapes.small) {
+        Text("第 ${s.list.firstVisibleItemIndex+1} 段", Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+@Composable
+private fun BoxScope.SelectionTools(s: ReadingText, selected: TextLocation,
+                                   copy: () -> Unit, highlight: () -> Unit, note: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    var height by remember { mutableIntStateOf(0) }
+    Surface(Modifier.align(Alignment.TopCenter).offset {
+        val info = s.list.layoutInfo
+        val rows = info.visibleItemsInfo.filter { it.index + 1 in selected.page..selected.endPage }
+        val first = rows.firstOrNull()
+        val last = rows.lastOrNull()
+        fun lineY(page: Int, source: Int, bottom: Boolean): Int? {
+            val layout = s.layouts[page] ?: return null
+            val line = s.visible[page] ?: return null
+            val offset = (line.display(source) - if (bottom) 1 else 0).coerceAtLeast(0)
+            val row = layout.getLineForOffset(offset)
+            return (if (bottom) layout.getLineBottom(row) else layout.getLineTop(row)).toInt()
+        }
+        val top = if (first?.index == selected.page-1) first.offset + (lineY(selected.page,selected.start,false) ?: 0) else 0
+        val bottom = if (last?.index == selected.endPage-1) last.offset +
+            (lineY(selected.endPage,selected.end,true) ?: last.size) else info.viewportEndOffset
+        IntOffset(0,toolbarTop(top,bottom,info.viewportEndOffset,height,16.dp.roundToPx()))
+    }.onSizeChanged { height = it.height }, shape = MaterialTheme.shapes.medium, shadowElevation = 4.dp) {
+        Row(Modifier.widthIn(max = 360.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = copy, modifier = Modifier.weight(1f)) { Text("复制") }
+            TextButton(onClick = highlight, enabled = s.indexReady, modifier = Modifier.weight(1f)) { Text("高亮") }
+            TextButton(onClick = note, enabled = s.indexReady, modifier = Modifier.weight(1.3f)) { Text("记笔记") }
+            Box {
+                Action(R.drawable.lc_ellipsis_vertical, "更多选文操作") { menu = true }
+                DropdownMenu(menu,{ menu=false }) {
+                    DropdownMenuItem(text = { Text(if (s.extending) "结束扩选" else "跨段扩选") },
+                        onClick = { s.extending = !s.extending; menu = false })
+                }
+            }
+        }
     }
 }
 
@@ -589,6 +689,9 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
                 else -> SpanStyle(color=color.primary,textDecoration=TextDecoration.Underline)
             }
             addStyle(style,span.start,span.end)
+            if (span.kind == InlineMark.Kind.LINK && span.url != null) {
+                addStringAnnotation("link",requireNotNull(span.url),span.start,span.end)
+            }
         }
         for (range in model.keywords)
             addStyle(SpanStyle(color=color.primary,fontWeight=FontWeight.Bold),range.first,range.last+1)
@@ -613,6 +716,7 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
         onDispose { s.layouts.remove(page); s.visible.remove(page) }
     }
     fun select(from: Int, to: Int) {
+        s.tools.motion()
         val prior = s.selection
         if (from == to) {
             if (!s.extending) s.selection = null
@@ -635,7 +739,7 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
         return
     }
     if (block.kind == TextKind.FENCE && page == block.group) CodeCopy(s, page)
-    if (target == null && selection.collapsed && !s.extending &&
+    if (target == null && selection.collapsed && !s.extending && line.marks.none { it.kind == InlineMark.Kind.LINK } &&
         (block.kind == TextKind.MATH || line.marks.any { it.kind == InlineMark.Kind.MATH }) &&
         FormulaLine(s,page,styled,model,style)) return
     val modifier = Modifier.fillMaxWidth().padding(start = if (line.list || block.kind == TextKind.QUOTE) 12.dp else 0.dp)
@@ -648,9 +752,8 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
             probe(s, page, view, coordinates)
         }
     }
-    SelectableLine(styled,measured,style,selection,::select) { s.layouts[page] = it }
+    SelectableLine(s,styled,measured,style,selection,::select) { s.layouts[page] = it }
     for (mark in line.marks) when (mark.kind) {
-        InlineMark.Kind.LINK -> TextLink(s,requireNotNull(mark.url))
         InlineMark.Kind.IMAGE -> TextPicture(s,requireNotNull(mark.url),line.text.substring(mark.start,mark.end),model.pictures[mark.url])
         else -> Unit
     }
@@ -658,13 +761,30 @@ private fun Paragraph(s: ReadingText, page: Int, model: ParagraphModel, size: In
 
 /** Leave reading rows light. Only the selected row needs a native editable selection controller. */
 @Composable
-internal fun SelectableLine(text: AnnotatedString, modifier: Modifier, style: TextStyle, selection: TextRange,
+internal fun SelectableLine(s: ReadingText, text: AnnotatedString, modifier: Modifier, style: TextStyle, selection: TextRange,
                             select: (Int,Int) -> Unit, onLayout: (TextLayoutResult) -> Unit = {}) {
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val current by rememberUpdatedState(select)
     val update: (TextLayoutResult) -> Unit = { layout = it; onLayout(it); ReaderPerf.mark("layout") }
     var dragging by remember { mutableStateOf(false) }
-    Box(modifier.pointerInput(text.text) {
+    val links = if (!text.hasStringAnnotations("link",0,text.length)) Modifier else Modifier.pointerInput(text) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+            if (up.uptimeMillis - down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis ||
+                s.selection != null || s.search != null) return@awaitEachGesture
+            val row = layout ?: return@awaitEachGesture
+            val i = row.getOffsetForPosition(up.position)
+            val hit = sequenceOf(i, i-1).filter { it in text.indices && row.getBoundingBox(it).contains(up.position) }
+                .mapNotNull { text.getStringAnnotations("link",it,it+1).firstOrNull() }.firstOrNull()
+            if (hit != null) {
+                up.consume()
+                s.tools.motion()
+                s.link = hit.item
+            }
+        }
+    }
+    Box(modifier.then(links).pointerInput(text.text) {
         var word = TextRange.Zero
         detectDragGesturesAfterLongPress(onDragStart = { offset ->
             val row = layout

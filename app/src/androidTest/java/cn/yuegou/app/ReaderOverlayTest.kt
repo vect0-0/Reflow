@@ -69,15 +69,22 @@ class ReaderOverlayTest {
                 val p = paperCenter(activity)
                 device.waitForIdle()
                 assertTrue(device.click(p.x, p.y))
-                node(By.text("返回书架"))
-                node(By.text("更多"))
+                node(By.desc("返回书架"))
+                node(By.desc("更多"))
+                node(By.desc("阅读设置"))
+                repeat(2) {
+                    node(By.desc("添加第 1 页书签").enabled(true)).click()
+                    node(By.desc("取消第 1 页书签").enabled(true)).click()
+                    node(By.desc("添加第 1 页书签").enabled(true))
+                }
+                assertTrue("Overlay moved the document", p == paperCenter(activity))
                 // Drag down at the first page so the next tap still targets the same blank area.
                 assertTrue(device.swipe(p.x, p.y, p.x, p.y + device.displayHeight / 8, 24))
-                assertTrue("Swipe did not hide tools", device.wait(Until.gone(By.text("返回书架")), 1400))
-                assertFalse(device.hasObject(By.text("更多")))
+                assertTrue("Swipe did not hide tools", device.wait(Until.gone(By.desc("返回书架")), 1400))
+                assertFalse(device.hasObject(By.desc("更多")))
 
                 assertTrue(device.click(p.x, p.y))
-                node(By.text("搜索")).click()
+                node(By.desc("搜索")).click()
                 val field = By.clazz("android.widget.EditText").pkg(ctx.packageName)
                 node(field).click()
                 device.waitForIdle()

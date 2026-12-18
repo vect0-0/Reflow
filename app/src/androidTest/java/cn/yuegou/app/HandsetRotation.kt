@@ -74,7 +74,7 @@ internal fun checkHandsetRotation(inst: Instrumentation, page: Activity, log: (S
         // Compose exposes virtual children that are not always found by platform text search.
         fun visible(node: AccessibilityNodeInfo?): Boolean {
             if (node == null || node.packageName != inst.targetContext.packageName) return false
-            if (node.isVisibleToUser && node.text?.toString() == "返回书架") return true
+            if (node.isVisibleToUser && node.contentDescription?.toString() == "返回书架") return true
             repeat(node.childCount) { if (visible(node.getChild(it))) return true }
             return false
         }

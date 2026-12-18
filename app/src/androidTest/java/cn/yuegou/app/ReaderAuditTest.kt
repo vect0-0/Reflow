@@ -115,6 +115,11 @@ class ReaderAuditTest {
         }
     }
 
+    private fun pdfAction(label: String) {
+        requireNotNull(device.wait(Until.findObject(By.desc("PDF 标记")), timeout)).click()
+        click(label)
+    }
+
     private fun shown(label: String) = assertTrue("Missing: $label; foreground=${device.currentPackageName}", device.wait(Until.hasObject(By.text(label)), timeout))
 
     private fun db(id: String) = runBlocking { store.page(id, 1) }
@@ -123,15 +128,15 @@ class ReaderAuditTest {
     private val blank = ContentRect(.50f,.50f,.50f,.50f)
     private fun chrome(reader: ActivityScenario<MainActivity>) {
         device.waitForIdle()
-        if (!device.hasObject(By.text("适合宽度"))) touch(reader,blank)
-        shown("适合宽度")
+        if (!device.hasObject(By.desc("阅读设置"))) touch(reader,blank)
+        assertTrue(device.wait(Until.hasObject(By.desc("阅读设置")), timeout))
     }
 
 
     @Test fun activityRecreationPreservesUnfinishedComment() = Fixture().use { f ->
         f.launch().use { reader ->
             touch(reader, f.rects.first(), true)
-            click("写 PDF 批注")
+            pdfAction("写 PDF 批注")
             val text = "unfinished note"
             val field = By.clazz("android.widget.EditText")
             val editor = await("New-comment editor was not ready") { device.findObjects(field).lastOrNull() }
@@ -152,7 +157,7 @@ class ReaderAuditTest {
     @Test fun activityRecreationPreservesStagedHighlight() = Fixture().use { f ->
         f.launch().use { reader ->
             touch(reader, f.rects.first(), true)
-            click("PDF 高亮")
+            pdfAction("PDF 高亮")
             chrome(reader)
             shown("保存副本")
             assertTrue(db(f.id).isEmpty())
@@ -160,6 +165,7 @@ class ReaderAuditTest {
             chrome(reader)
             val hasSave = device.hasObject(By.text("保存副本"))
             touch(reader, f.rects.first(), true)
+            requireNotNull(device.wait(Until.findObject(By.desc("PDF 标记")), timeout)).click()
             val canRemove = device.wait(Until.hasObject(By.text("取消 PDF 高亮")), timeout)
             val canCreate = device.hasObject(By.text("PDF 高亮"))
             assertTrue("After recreation, staged highlight: save=$hasSave remove=$canRemove create=$canCreate committedRows=${db(f.id).size}",hasSave && canRemove)
@@ -210,27 +216,30 @@ class ReaderAuditTest {
                 }
                 clicked.takeIf { it }
             }
-            shown("适合宽度")
+            assertTrue(device.wait(Until.hasObject(By.desc("阅读设置")), timeout))
         }
     }
 
     private fun output(reader: ActivityScenario<MainActivity>) {
         chrome(reader)
-        click("更多")
+        requireNotNull(device.wait(Until.findObject(By.desc("更多")),timeout)).click()
         click("分享、导出与转换")
     }
 
     @Test fun lastSavedVersionIgnoresPendingHighlight() = Fixture().use { f ->
         f.launch().use { reader ->
             touch(reader, f.rects.first(), true)
-            click("PDF 高亮")
-            lateinit var original: PdfView
-            reader.onActivity { original = requireNotNull(pdfView(it.window.decorView)) }
+            pdfAction("PDF 高亮")
+            val original = await("Reader did not regain focus after the annotation menu closed") {
+                var view: PdfView? = null
+                reader.onActivity { view = pdfView(it.window.decorView) }
+                view
+            }
             click("保存副本")
             rows(f.id,"First highlight was not committed") { it.singleOrNull()?.quote == "按" }
             assertTrue("Save still pending", device.wait(Until.gone(By.text("保存副本")), timeout))
             touch(reader, f.rects.last(), true, replaced = original)
-            click("PDF 高亮")
+            pdfAction("PDF 高亮")
             output(reader)
             click("输出上次保存的版本")
             shown("分享已保存编辑副本")
@@ -243,7 +252,7 @@ class ReaderAuditTest {
     @Test fun saveAndOutputSelectsSavedCopy() = Fixture().use { f ->
         f.launch().use { reader ->
             touch(reader, f.rects.first(), true)
-            click("PDF 高亮")
+            pdfAction("PDF 高亮")
             output(reader)
             click("保存并输出")
             shown("PDF 文件工具")

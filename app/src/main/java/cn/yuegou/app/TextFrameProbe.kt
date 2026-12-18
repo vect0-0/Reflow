@@ -10,5 +10,5 @@ internal object TextFrameProbe {
 }
 
 internal fun firstWindowLines(heightDp: Int, scale: Float): Int =
-    (ceil((heightDp - 96).coerceAtLeast(0) / (18f * 1.6f * scale.coerceAtLeast(.5f))).toInt() + 2)
+    (ceil(heightDp.coerceAtLeast(0) / (18f * 1.6f * scale.coerceAtLeast(.5f))).toInt() + 2)
         .coerceIn(4, 96)

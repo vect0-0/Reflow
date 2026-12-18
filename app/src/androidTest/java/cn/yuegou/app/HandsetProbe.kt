@@ -69,17 +69,31 @@ internal class HandsetProbe(private val inst: Instrumentation, private val args:
 
     private fun interaction(activity: Activity, i: Int, corpus: HandsetCorpus) {
         fun button(name: String): AccessibilityNodeInfo {
-            var node = awaitNode { it.text?.toString() == name }
+            var node = awaitNode { it.contentDescription?.toString() == name || it.text?.toString() == name }
             while (!node.isClickable) node = requireNotNull(node.parent)
             check(node.isEnabled)
             return node
         }
         val pdf = corpus.sample == "paper.pdf"
         val term = if (pdf) "latency" else requireNotNull(corpus.text)
-        if (pdf && matching(uiAutomation.rootInActiveWindow) { it.text?.toString() == "搜索" } == null) {
-            // Normal PDF reading starts in immersive mode. Reveal controls before timing Search.
-            runOnMainSync { check((paper(activity.window.decorView) as PdfView).performClick()) }
+        fun showTools() {
+            if (matching(uiAutomation.rootInActiveWindow) { it.contentDescription?.toString() == "搜索" } != null) return
+            if (pdf) runOnMainSync { check((paper(activity.window.decorView) as PdfView).performClick()) }
+            else {
+                // Tap the text margin, outside inline links and selectable words.
+                val bounds = Rect()
+                awaitNode { it.text?.toString()?.contains(term) == true }.getBoundsInScreen(bounds)
+                val x = (bounds.left - 2).coerceAtLeast(1).toFloat()
+                val y = bounds.exactCenterY()
+                val start = SystemClock.uptimeMillis()
+                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0)
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    try { inst.sendPointerSync(event) } finally { event.recycle() }
+                }
+            }
         }
+        showTools()
         val tool = button("搜索")
         val touch = clock
         check(tool.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -97,9 +111,12 @@ internal class HandsetProbe(private val inst: Instrumentation, private val args:
         val prefix = if (pdf) "第 1 页 · " else "第 1 段 · "
         awaitNode { it.text?.startsWith(prefix) == true || (!pdf && it.text?.startsWith("1/") == true) }
         log("run=$i first_hit_ms=${clock-submitted}")
-        if (pdf) check(button("关闭").performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        else inst.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-        awaitNode { it.text?.toString() == "搜索" }
+        check(button("关闭").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        if (!pdf) {
+            awaitNode { it.text?.toString()?.contains(term) == true && !it.isEditable }
+            showTools()
+        }
+        awaitNode { it.contentDescription?.toString() == "搜索" }
     }
 
     private fun gestures(page: Activity, probe: HandsetDiagnostics, i: Int) {
@@ -213,7 +230,7 @@ internal class HandsetProbe(private val inst: Instrumentation, private val args:
                         if (!area.isEmpty) matched++
                         if (!diagnosed && clock-start > 5000) {
                             diagnosed = true
-                            val reader = matching(root) { it.text?.toString() == "返回书架" } != null
+                            val reader = matching(root) { it.contentDescription?.toString() == "返回书架" } != null
                             val retry = matching(root) { it.text?.toString() == "重试" } != null
                             val first = matching(root) { (it.text?.length ?: 0) >= 16 }
                             log("reader=$reader retry=$retry text_length=${first?.text?.length} matched=$matched contrast=$maxContrast pixels=$pixelStatus area=$area")
